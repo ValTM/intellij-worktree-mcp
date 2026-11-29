@@ -14,6 +14,14 @@ class WorktreeTools : McpToolset {
     suspend fun worktree_status(): String = gson.toJson(operations.worktree_status())
 
     @McpTool
+    @McpDescription("Stage an explicitly authorized local Worktree Lifecycle MCP ZIP update using the IDE's native installer. Preserves compatibility, signature and policy prompts; requires interactive approval when prompted. Requires the exact IDE home and an open project. Keeps a private archive copy for restart; does not restart or unload the running plugin. A staged result means restart is still required.")
+    suspend fun worktree_install_plugin(
+        @McpDescription("Absolute path to the authorized Worktree Lifecycle MCP ZIP.") archive: String,
+        @McpDescription("Absolute canonical directory of an open project in the target IDE.") directory: String,
+        @McpDescription("Expected IDE home (macOS: the app bundle's Contents directory). Refuses another IDE installation.") ideHome: String,
+    ): String = gson.toJson(PluginInstallation.install(archive, directory, ideHome))
+
+    @McpTool
     @McpDescription("Discover all Git worktrees of an explicitly selected repository, including unopened and prunable worktrees. Reports canonical paths and IDE open/current state without selecting a window. Git failures return unavailable, never an empty successful inventory.")
     suspend fun worktree_discover(
         @McpDescription("Absolute directory of the explicitly selected Git repository.") repositoryDirectory: String,
