@@ -164,6 +164,12 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                 "In sync", "Clean", "Unavailable", "Request failed", reviewError = "Request failed",
             )))
             rows.add(WorktreeStatusSnapshot(entry, WorktreeDisplayStatus("In sync", "Clean", "No PR", "No matching PR")))
+            panel.javaClass.getDeclaredMethod("applyInventory", WorktreeInventorySnapshot::class.java).apply { isAccessible = true }
+                .invoke(panel, WorktreeInventorySnapshot(listOf(entry, entry), null, 1, rows.map { it as WorktreeStatusSnapshot }))
+            assertTrue(panel.reviewWarning.isVisible)
+            assertEquals("", panel.reviewWarning.text.orEmpty())
+            assertTrue(panel.reviewWarning.toolTipText.contains("Request failed"))
+            assertEquals("Request failed", panel.reviewWarning.accessibleContext.accessibleDescription)
             val table = panel.table
             val renderer = table.getDefaultRenderer(Any::class.java)
             fun color(row: Int, column: Int, selected: Boolean = false) = renderer.getTableCellRendererComponent(
@@ -186,6 +192,12 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                 reviewIcon = AllIcons.Vcs.Branch,
             ))
             val table = panel.table
+            val identity = table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
+                table, table.model.getValueAt(0, 0), false, false, 0, 0,
+            ) as JLabel
+            assertFalse(identity.text.contains("/worktree"))
+            assertTrue(identity.toolTipText.contains("/worktree"))
+            assertTrue(identity.accessibleContext.accessibleName.contains("/worktree"))
             assertEquals(3, table.columnCount)
             for ((index, icon) in listOf(1 to AllIcons.Actions.Upload, 2 to AllIcons.Vcs.Branch)) {
                 val label = if (index == 1) "Ahead 2" else "Open #12"

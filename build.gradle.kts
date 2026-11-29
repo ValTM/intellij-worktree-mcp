@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "local.worktree"
-version = "1.0.3"
+version = "1.0.3" + providers.gradleProperty("devTimestamp").map { ".dev.$it" }.getOrElse("")
 
 val webstormPath = providers.gradleProperty("webstormPath")
     .orElse("${System.getProperty("user.home")}/Applications/WebStorm.app")

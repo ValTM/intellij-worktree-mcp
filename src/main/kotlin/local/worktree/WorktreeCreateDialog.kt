@@ -35,8 +35,10 @@ internal class CreateDialog(
     project: Project,
     repository: String,
     initial: WorktreeCreateInput = WorktreeCreateInput(),
+    mainRepository: GitWorktree? = null,
+    currentWorktree: GitWorktree? = null,
 ) : DialogWrapper(project) {
-    private val repositoryField = JBTextField(repository, 40).apply { isEditable = false; caretPosition = 0 }
+    private val identityHeader = worktreeIdentityHeader(mainRepository, currentWorktree, repository)
     private val branch = JBTextField(initial.branch, 40)
     private val start = JBTextField(initial.start, 40)
     private val directory = JBTextField(initial.directory, 40).apply {
@@ -57,7 +59,7 @@ internal class CreateDialog(
     }
 
     override fun createCenterPanel(): JComponent = createForm(
-        "Repository" to repositoryField,
+        null to identityHeader,
         "Branch mode" to JPanel().apply {
             layout = BoxLayout(this, BoxLayout.X_AXIS)
             add(newBranch)
@@ -66,6 +68,7 @@ internal class CreateDialog(
         },
         "Branch" to branch,
         "Starting ref" to start,
+        null to plainText("HEAD and relative refs resolve in the current worktree shown above."),
         null to plainText("For an existing branch, the ref must resolve to its tip."),
         "Destination" to directory,
         null to copySettings,
@@ -90,6 +93,8 @@ internal class CreationReviewDialog(
     project: Project,
     private val plan: JsonObject,
     private val copySettings: Boolean,
+    private val mainRepository: GitWorktree? = null,
+    private val currentWorktree: GitWorktree? = null,
 ) : DialogWrapper(project) {
     companion object {
         const val BACK_EXIT_CODE = 2
@@ -108,7 +113,7 @@ internal class CreationReviewDialog(
     override fun createCenterPanel(): JComponent {
         fun value(key: String) = plainText(plan.get(key).asString, selectable = true)
         val content = createForm(
-            "Repository" to value("repositoryDirectory"),
+            null to worktreeIdentityHeader(mainRepository, currentWorktree, plan.get("repositoryDirectory").asString, "From worktree"),
             "Destination" to value("directory"),
             "Branch" to value("branch"),
             "Branch mode" to plainText(if (plan.get("newBranch").asBoolean) "New branch" else "Existing branch (never reset)"),

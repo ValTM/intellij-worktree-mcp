@@ -12,6 +12,11 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.components.JBLabel
+import javax.swing.BoxLayout
+import javax.swing.JComponent
+import javax.swing.JPanel
 import com.intellij.openapi.util.SystemInfoRt
 import com.intellij.openapi.vcs.changes.ui.ChangesViewContentManager
 import git4idea.GitWorkingTree
@@ -88,15 +93,20 @@ class WorktreeOpener(private val project: Project, private val scope: CoroutineS
     ): JsonObject? {
         val operations = WorktreeOperations()
         if (merge) {
-            val verb = if (operations.windowStates(project).containsKey(Path.of(directory).toRealPath().toString()))
-                "Merge All" else "Open and Merge All"
+            val canonicalDirectory = Path.of(directory).toRealPath().toString()
+            val verb = if (operations.windowStates(project).containsKey(canonicalDirectory)) "Merge All" else "Open and Merge All"
+            val entry = service<WorktreeInventoryService>().inventory(directory).current().entries
+                .singleOrNull { it.directory == canonicalDirectory }
             val confirmed = withContext(Dispatchers.EDT) {
-                !project.isDisposed && Messages.showYesNoDialog(
-                    project,
-                    "Project: $directory\n\nMerge ALL eligible project windows, including unrelated projects.\n" +
-                        "Select this project's tab after merging.",
-                    verb, verb, "Cancel", Messages.getQuestionIcon(),
-                ) == Messages.YES
+                !project.isDisposed && object : DialogWrapper(project) {
+                    init { title = verb; init(); setOKButtonText(verb) }
+                    override fun createCenterPanel(): JComponent = JPanel().apply {
+                        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                        add(worktreeSummaryLabel(directory, entry?.branch ?: branch, entry?.head))
+                        add(JBLabel("Merge ALL eligible project windows, including unrelated projects."))
+                        add(JBLabel("Select this project's tab after merging."))
+                    }
+                }.showAndGet()
             }
             if (!confirmed) return null
         }
