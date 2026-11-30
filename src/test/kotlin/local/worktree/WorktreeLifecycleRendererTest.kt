@@ -37,6 +37,7 @@ import java.nio.file.Path
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JLabel
 
 class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
@@ -306,6 +307,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val releaseOne = CompletableDeferred<Unit>()
+        val firstReview = AtomicReference<String>()
         val active = AtomicInteger()
         val reads = AtomicInteger()
         val peak = AtomicInteger()
@@ -335,11 +337,12 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             project.replaceService(WorktreeReviewStatusProvider::class.java, object : WorktreeReviewStatusProvider {
                 override suspend fun read(repository: GitRepository, remoteName: String?, branch: String): WorktreeReviewStatus {
                     reads.incrementAndGet()
+                    val completesFirst = firstReview.compareAndSet(null, branch)
                     val count = active.incrementAndGet()
                     peak.accumulateAndGet(count, ::maxOf)
                     if (count == 4) started.complete(Unit)
                     try {
-                        if (branch == "linked") releaseOne.await() else release.await()
+                        if (completesFirst) releaseOne.await() else release.await()
                         if (fail.get()) throw IOException("Review offline")
                         return WorktreeReviewStatus("Open #42", "Review snapshot", icon = AllIcons.Vcs.Branch)
                     } finally { active.decrementAndGet() }
@@ -357,6 +360,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             assertTrue(refreshing())
             assertEquals(6, view.table.rowCount)
             val linkedRow = (0 until view.table.rowCount).single { view.table.model.getValueAt(it, 0) == "linked" }
+            val firstReviewRow = (0 until view.table.rowCount).single { view.table.model.getValueAt(it, 0) == firstReview.get() }
             val other = WorktreeLifecyclePanel(project)
             secondPanel = other
             PlatformTestUtil.waitWithEventsDispatching("Second panel renders the same progressive snapshot", { other.table.rowCount == 6 }, 10)
@@ -370,19 +374,19 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             fun icon(row: Int, column: Int) = (view.table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
                 view.table, view.table.model.getValueAt(row, column), false, false, row, column,
             ) as JLabel).icon
-            assertTrue(icon(linkedRow, 2) is AnimatedIcon)
+            assertTrue(icon(firstReviewRow, 2) is AnimatedIcon)
             assertFalse(icon(linkedRow, 1) is AnimatedIcon)
             releaseOne.complete(Unit)
             PlatformTestUtil.waitWithEventsDispatching("Completed review appears while others wait", {
-                view.table.model.getValueAt(linkedRow, 2) == "Open #42"
+                view.table.model.getValueAt(firstReviewRow, 2) == "Open #42"
             }, 10)
             PlatformTestUtil.waitWithEventsDispatching("Completed review fans out to both panels", {
-                other.table.model.getValueAt(linkedRow, 2) == "Open #42"
+                other.table.model.getValueAt(firstReviewRow, 2) == "Open #42"
             }, 10)
             Disposer.dispose(other)
             secondPanel = null
             assertTrue(refreshing())
-            assertSame(AllIcons.Vcs.Branch, icon(linkedRow, 2))
+            assertSame(AllIcons.Vcs.Branch, icon(firstReviewRow, 2))
             release.complete(Unit)
             PlatformTestUtil.waitWithEventsDispatching("Reviews finish", { !refreshing() }, 10)
             assertEquals(4, peak.get())
