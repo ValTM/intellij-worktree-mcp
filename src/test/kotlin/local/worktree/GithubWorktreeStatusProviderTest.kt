@@ -11,18 +11,16 @@ import org.jetbrains.plugins.github.exceptions.GithubStatusCodeException
 import java.io.IOException
 
 class GithubWorktreeStatusProviderTest : TestCase() {
-    fun testNativeSelectionWinsThenProjectDefaultWithoutGuessingAmongMatchingAccounts() {
+    fun testProjectDefaultWinsWithoutGuessingAmongMatchingAccounts() {
         val default = GithubAccount("default", GithubServerPath.DEFAULT_SERVER, "default-id")
         val other = GithubAccount("other", GithubServerPath.DEFAULT_SERVER, "other-id")
         val foreign = GithubAccount("enterprise", GithubServerPath("github.example.com"), "foreign-id")
         val matching = listOf(default, other)
-        assertSame(other, githubReviewAccount(matching, default, other))
-        assertSame(default, githubReviewAccount(matching, default, foreign))
-        assertSame(default, githubReviewAccount(matching, default, null))
-        assertNull(githubReviewAccount(matching, null, null))
-        assertNull(githubReviewAccount(matching, foreign, null))
-        assertSame(other, githubReviewAccount(listOf(other), foreign, null))
-        assertNull(githubReviewAccount(emptyList(), default, other))
+        assertSame(default, githubReviewAccount(matching, default))
+        assertNull(githubReviewAccount(matching, null))
+        assertNull(githubReviewAccount(matching, foreign))
+        assertSame(other, githubReviewAccount(listOf(other), foreign))
+        assertNull(githubReviewAccount(emptyList(), default))
     }
 
     fun testFailuresExposeCauseInsteadOfUnknownOrNoPullRequest() {
