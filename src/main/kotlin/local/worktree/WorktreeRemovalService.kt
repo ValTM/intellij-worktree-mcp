@@ -104,7 +104,7 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
                         ).also { removalResult = it }
                     },
                     refresh = {
-                        service<WorktreeInventoryService>().inventory(liveRepository).refreshStatus(liveProject, liveRepository)
+                        service<WorktreeInventoryService>().inventory(liveRepository).refresh()
                     },
                 ) ?: break
                 withContext(Dispatchers.EDT) {

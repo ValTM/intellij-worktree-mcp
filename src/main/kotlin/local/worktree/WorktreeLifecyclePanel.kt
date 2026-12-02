@@ -114,9 +114,9 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             val value = rows[row]
             return when (column) {
                 0 -> worktreeDisplayName(value.entry.directory, value.entry.branch, value.entry.head)
-                1 -> value.status?.syncLabel ?: if (value.failure != null) "Unavailable" else "Loading…"
+                1 -> value.status?.syncLabel ?: if (value.localLoading) "Loading…" else "Unavailable"
                 2 -> value.status?.let { it.reviewLabel + if (it.reviewCached) " · Cached" else "" }
-                    ?: if (value.failure != null) "Unknown" else "Loading…"
+                    ?: if (value.localLoading) "Loading…" else "Unknown"
                 else -> ""
             }
         }
@@ -342,7 +342,10 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         action("Remove Worktrees…", "Review removal candidates",
             AllIcons.General.Delete, { repository() != null && rows.isNotEmpty() }, ::remove)
         addSeparator()
-        action("Refresh", "Fetch and refresh", AllIcons.Actions.Refresh, { true }, ::refresh)
+        action("Refresh", "Refresh local worktree status", AllIcons.Actions.Refresh, { true }, ::refresh)
+        action("Fetch", "Fetch remote refs and update pull request status", AllIcons.Actions.Download, { repository() != null }) {
+            reload(fetch = true)
+        }
     }
 
     private fun updateRepositories() {
@@ -421,7 +424,8 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
     private fun refresh() {
         if (operationBusy()) return
         updateRepositories()
-        reload(fetch = true)
+        inventoryRefreshPending = true
+        reload(fetch = false)
     }
 
     private fun reload(fetch: Boolean) {
@@ -445,12 +449,10 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             message.text = "No Git repositories mapped in this project. Refresh after configuring Git."
             return
         }
-        if (fetch) GitRepositoryManager.getInstance(project).repositories.singleOrNull { it.root.path == repository }
-            ?.workingTreeHolder?.scheduleReload()
         localReloadPending = false
         val reconcile = inventoryRefreshPending || (inventory != null && inventoryRepository == repository)
         inventoryRefreshPending = false
-        task(if (fetch) "Refreshing remote and review status…" else "Reading local worktrees…") {
+        task(if (fetch) "Fetching remote and review status…" else "Reading local worktrees…") {
             val current = observeInventory(repository)
             val snapshot = if (fetch || reconcile) current.refreshStatus(project, repository, fetch) else current.current(project, repository)
             withContext(Dispatchers.EDT) { applyInventory(snapshot) }
@@ -489,7 +491,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         message.text = when {
             snapshot.error != null -> "Worktree inventory unavailable: ${snapshot.error}"
             snapshot.refreshing -> "Refreshing worktree status…"
-            snapshot.refreshFailure != null -> "Refresh failed: ${snapshot.refreshFailure}. Showing local/cached status; Refresh retries."
+            snapshot.refreshFailure != null -> "${snapshot.refreshFailure}. Showing local/cached status; Fetch retries."
             else -> "${rows.size} worktrees"
         }
         message.toolTipText = message.text
@@ -748,15 +750,12 @@ internal fun JBLabel.updateReviewWarning(diagnostic: String?) {
     accessibleContext.accessibleDescription = toolTipText
 }
 
-internal fun WorktreeInventorySnapshot?.needsRemovalStatusRefresh(): Boolean = this == null || rows.any {
-    it.status?.let { status -> status.reviewError != null && (status.reviewLabel == "Login required" || status.reviewLabel == "Choose account") } == true
-}
-
 internal suspend fun selectWorktreesForRemoval(
     project: Project, repository: String, initialSelection: WorktreeRemovalDialog.Selection? = null,
 ): WorktreeRemovalDialog.Selection? {
     val shared = service<WorktreeInventoryService>().inventory(repository)
-    if (shared.snapshots.value.needsRemovalStatusRefresh()) shared.refreshStatus(project, repository, fetch = false)
+    if (initialSelection?.cleanup != false) shared.refreshCleanup(project, repository)
+    else shared.refreshStatus(project, repository)
     return withContext(Dispatchers.EDT) {
         if (project.isDisposed) return@withContext null
         val dialog = WorktreeRemovalDialog(
@@ -801,7 +800,10 @@ internal class WorktreeRemovalDialog(
     internal val cleanupMode = JBCheckBox("Verified cleanup", initialSelection?.cleanup ?: cleanup).apply {
         isEnabled = candidates.isNotEmpty()
         toolTipText = "Require merge or closed-PR evidence"
-        addActionListener { projectCandidates() }
+        addActionListener {
+            refreshStatus.text = if (isSelected) "Check Cleanup" else "Refresh"
+            projectCandidates()
+        }
     }
     internal val closeSelectedProjects = JBCheckBox("Close selected open projects before review", initialSelection?.closeProjectsEnabled ?: true).apply {
         toolTipText = "Confirm project closure before removal"
@@ -999,28 +1001,42 @@ internal class WorktreeRemovalDialog(
         choices.forEach { it.selected.isSelected = false }
         updateSelection()
     } }
-    internal val refreshStatus = JButton("Refresh", AllIcons.Actions.Refresh).apply {
-        toolTipText = "Fetch and refresh"
-        addActionListener {
-            isEnabled = false
-            text = "Refreshing…"
-            scope.launch {
-                try {
-                    val snapshot = service<WorktreeInventoryService>().inventory(repository)
-                        .refreshStatus(project, repository, fetch = true)
-                    candidates = snapshot.removalCandidates(openProjects())
-                    projectCandidates()
-                    snapshot.refreshFailure?.let { status.text = "Refresh failed: $it" }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (cancelled: ProcessCanceledException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    status.text = "Refresh failed: ${error.message ?: error.javaClass.simpleName}"
-                } finally {
-                    text = "Refresh"
-                    isEnabled = true
-                }
+    private var statusRefreshInProgress = false
+    internal val refreshStatus: JButton = JButton(if (cleanupMode.isSelected) "Check Cleanup" else "Refresh", AllIcons.Actions.Refresh).apply {
+        addActionListener { refreshCandidates(fetch = false) }
+    }
+    private val fetchStatus = JButton("Fetch", AllIcons.Actions.Download).apply {
+        toolTipText = "Fetch remote refs and update pull request status"
+        addActionListener { refreshCandidates(fetch = true) }
+    }
+    private fun refreshCandidates(fetch: Boolean) {
+        if (statusRefreshInProgress) return
+        val cleanup = !fetch && cleanupMode.isSelected
+        statusRefreshInProgress = true
+        refreshStatus.isEnabled = false
+        fetchStatus.isEnabled = false
+        updateSelection()
+        scope.launch {
+            val title = if (fetch) "Fetch" else if (cleanup) "Cleanup check" else "Refresh"
+            try {
+                val shared = service<WorktreeInventoryService>().inventory(repository)
+                val snapshot = if (cleanup) shared.refreshCleanup(project, repository)
+                    else shared.refreshStatus(project, repository, fetch)
+                candidates = snapshot.removalCandidates(openProjects())
+                projectCandidates()
+                val failure = snapshot.error?.let { "$title failed: $it" } ?: snapshot.refreshFailure
+                if (failure != null) status.text = failure
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cancelled: ProcessCanceledException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status.text = "$title failed: ${error.message ?: error.javaClass.simpleName}"
+            } finally {
+                statusRefreshInProgress = false
+                refreshStatus.isEnabled = true
+                fetchStatus.isEnabled = true
+                isOKActionEnabled = choices.any { it.selected.isEnabled && it.selected.isSelected }
             }
         }
     }
@@ -1095,12 +1111,12 @@ internal class WorktreeRemovalDialog(
         selectAll.isEnabled = choices.any { it.selected.isEnabled && !it.selected.isSelected }
         clearSelection.isEnabled = choices.any { it.selected.isSelected }
         val count = choices.count { it.selected.isEnabled && it.selected.isSelected }
-        status.text = "$count selected · ${choices.count { it.selected.isEnabled }} available"
+        status.text = if (statusRefreshInProgress) "Checking worktree status…" else "$count selected · ${choices.count { it.selected.isEnabled }} available"
         closeSelectedProjects.isEnabled = choices.any { it.plan.open && !it.plan.entry.main }
         closeSelectedProjects.text = if (closeSelectedProjects.isEnabled) "Close selected open projects before review"
             else "Close selected open projects before review — No open worktrees"
         setOKButtonText(if (currentSelection().closeProjects.isNotEmpty()) "Review Project Closure…" else "Review Removal…")
-        isOKActionEnabled = count > 0
+        isOKActionEnabled = !statusRefreshInProgress && count > 0
     }
 
     override fun createCenterPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(12))).apply {
@@ -1116,7 +1132,7 @@ internal class WorktreeRemovalDialog(
         }, BorderLayout.NORTH)
         val list = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
             add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0)).apply {
-                add(selectSafe); add(selectAll); add(clearSelection); add(refreshStatus)
+                add(selectSafe); add(selectAll); add(clearSelection); add(refreshStatus); add(fetchStatus)
             }, BorderLayout.NORTH)
             add(JBScrollPane(candidatesTable), BorderLayout.CENTER)
             minimumSize = JBUI.size(300, 220)

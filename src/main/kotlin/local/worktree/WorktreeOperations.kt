@@ -44,7 +44,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.nio.file.Files
@@ -235,17 +234,15 @@ internal class WorktreeOperations {
         if (directories.isEmpty()) return@inventoryResult json(mapOf("status" to "preview", "results" to emptyList<JsonObject>()))
         require(Path.of(repositoryDirectory).isAbsolute) { "Repository directory must be absolute" }
         require(directories.all { Path.of(it).isAbsolute }) { "Worktree directories must be absolute" }
-        val cleanupProject = cleanupProjectProvider(repositoryDirectory, cleanup)
-        // Fetch before the batch snapshot, but preserve per-target blockers if cleanup is unavailable.
-        val project = runCatching { cleanupProject() }.onFailure {
-            if (it !is IOException && it !is IllegalArgumentException) throw it
-        }
+        val cleanupEvidence = cleanupEvidenceProvider(repositoryDirectory, cleanup)
         val entries = discover(repositoryDirectory)
         val results = directories.map { directory ->
             removalResult(directory) {
-                removalPreview(repositoryDirectory, directory, { project.getOrThrow() },
-                    GitWorktrees.RemovalOptions(directory in deleteLocalBranches, directory in deleteLocalChanges),
-                    directory in includeClosedUnmerged, entries).second
+                val options = GitWorktrees.RemovalOptions(directory in deleteLocalBranches, directory in deleteLocalChanges)
+                inspectRemoval(directory, entries, options, cleanupEvidence) { entry, evidence ->
+                    val plan = GitWorktrees.previewRemove(repositoryDirectory, directory, options)
+                    removalProjection(entry, plan, evidence, directory in includeClosedUnmerged)
+                }
             }
         }
         json(mapOf("status" to "preview", "results" to results))
@@ -262,26 +259,28 @@ internal class WorktreeOperations {
     ): JsonObject = inventoryResult {
         require(directories.size == confirmations.size) { "Each directory requires its own preview confirmation" }
         validateRemovalOptions(directories, deleteLocalBranches, deleteLocalChanges, includeClosedUnmerged)
-        val cleanupProject = cleanupProjectProvider(repositoryDirectory, cleanup)
+        if (directories.isEmpty()) return@inventoryResult json(mapOf("status" to "completed", "results" to emptyList<JsonObject>()))
+        val cleanupEvidence = cleanupEvidenceProvider(repositoryDirectory, cleanup)
+        val entries = runCatching { discover(repositoryDirectory) }.onFailure {
+            if (it !is IOException && it !is IllegalArgumentException) throw it
+        }
         val results = directories.mapIndexed { index, directory ->
             removalResult(directory) {
                 ProjectWindowLifecycle.operation.withLock {
-                    val (candidate, preview) = removalPreview(repositoryDirectory, directory, cleanupProject,
-                        GitWorktrees.RemovalOptions(directory in deleteLocalBranches, directory in deleteLocalChanges),
-                        directory in includeClosedUnmerged)
-                    if (preview["status"].asString != "preview") return@withLock preview
-                    val plan = requireNotNull(candidate)
-                    require(confirmations[index].isNotEmpty() && confirmations[index] == preview["confirmation"].asString) {
-                        "Removal state or options changed; obtain and approve a new preview"
-                    }
-                    val removed = GitWorktrees.remove(plan, plan.confirmation) {
-                        val path = canonical(plan.directory)
-                        require(path != null && !onEdt { overlapsOpenProject(path) }) {
-                            "Project opened or is still closing; close it separately and obtain a new preview"
+                    val options = GitWorktrees.RemovalOptions(directory in deleteLocalBranches, directory in deleteLocalChanges)
+                    inspectRemoval(directory, entries.getOrThrow(), options, cleanupEvidence) { entry, evidence ->
+                        var blocked: JsonObject? = null
+                        // Take the final Git snapshot after network proof, immediately before applying the approved state.
+                        val removed = GitWorktrees.remove(repositoryDirectory, directory, options, confirmations[index]) { plan ->
+                            val preview = removalProjection(entry, plan, evidence, directory in includeClosedUnmerged, ModalityState.nonModal())
+                            if (preview["status"].asString == "preview") preview["confirmation"].asString else {
+                                blocked = preview
+                                null
+                            }
                         }
+                        blocked ?: json(mapOf("directory" to removed, "status" to "removed",
+                            "localBranchDeleted" to options.deleteLocalBranch))
                     }
-                    gson.toJsonTree(mapOf("directory" to removed, "status" to "removed",
-                        "localBranchDeleted" to plan.options.deleteLocalBranch)).asJsonObject
                 }
             }
         }
@@ -367,44 +366,30 @@ internal class WorktreeOperations {
         } ?: throw IOException("Open the repository as an IDE Git root before cleanup")
     }
 
-    private fun cleanupProjectProvider(repositoryDirectory: String, cleanup: Boolean): suspend () -> Project? {
-        val mutex = Mutex()
+    private fun cleanupEvidenceProvider(
+        repositoryDirectory: String, cleanup: Boolean,
+    ): (suspend (GitWorktree) -> CleanupEvidence)? {
+        if (!cleanup) return null
+        val targets = WorktreeCleanup.RemoteTargets()
         var project: Result<Project>? = null
-        return {
-            if (!cleanup) null else mutex.withLock {
-                val initialized = project ?: runCatching {
-                    cleanupProject(repositoryDirectory).also { WorktreeStatusReader.refresh(it, repositoryDirectory) }
-                }.also { project = it }
-                initialized.getOrThrow()
-            }
+        return { entry ->
+            val initialized = project ?: runCatching {
+                cleanupProject(repositoryDirectory).also { WorktreeStatusReader.refresh(it, repositoryDirectory) }
+            }.onFailure {
+                if (it !is IOException && it !is IllegalArgumentException) throw it
+            }.also { project = it }
+            WorktreeCleanup.preview(initialized.getOrThrow(), repositoryDirectory, entry, targets)
         }
     }
 
-    private suspend fun removalPreview(
-        repositoryDirectory: String, directory: String, cleanupProject: suspend () -> Project?,
-        options: GitWorktrees.RemovalOptions, includeClosedUnmerged: Boolean,
-        batchEntries: List<GitWorktree>? = null,
-    ): Pair<GitWorktrees.RemovalPlan?, com.google.gson.JsonObject> {
+    private suspend fun inspectRemoval(
+        directory: String, entries: List<GitWorktree>, options: GitWorktrees.RemovalOptions,
+        cleanupEvidence: (suspend (GitWorktree) -> CleanupEvidence)?,
+        inspect: suspend (GitWorktree, CleanupEvidence?) -> JsonObject,
+    ): JsonObject {
         val supplied = Path.of(directory)
         require(supplied.isAbsolute) { "Worktree directory must be absolute" }
         val path = canonical(directory) ?: supplied.normalize()
-        val entries = batchEntries ?: discover(repositoryDirectory)
-        removalPreflight(path, entries, options)?.let { return null to it }
-        val plan = GitWorktrees.previewRemove(repositoryDirectory, directory, options)
-        val project = cleanupProject()
-        val currentEntry = (if (project != null && batchEntries == null) discover(repositoryDirectory) else entries)
-            .singleOrNull { it.directory == plan.directory }
-        val evidence = if (project != null) {
-            if (currentEntry != null) WorktreeCleanup.preview(project, repositoryDirectory, currentEntry)
-            else CleanupEvidence("BLOCKED", "Cleanup evidence is unavailable", "")
-        } else null
-        return plan to removalProjection(currentEntry, plan, evidence, includeClosedUnmerged,
-            onEdt(ModalityState.any()) { overlapsOpenProject(path) })
-    }
-
-    private suspend fun removalPreflight(
-        path: Path, entries: List<GitWorktree>, options: GitWorktrees.RemovalOptions,
-    ): JsonObject? {
         val entry = entries.singleOrNull { it.directory == path.toString() }
         val open = onEdt(ModalityState.any()) { overlapsOpenProject(path) }
         val blocks = WorktreeRemovalPolicy.blockers(entry, open)
@@ -417,13 +402,19 @@ internal class WorktreeOperations {
                 "cleanupKind" to "NOT_CHECKED", "cleanupDetails" to "Not evaluated because removal is blocked",
             )).asJsonObject
         }
-        return null
+        val eligible = requireNotNull(entry)
+        return inspect(eligible, cleanupEvidence?.invoke(eligible))
     }
 
-    private fun removalProjection(
-        entry: GitWorktree?, plan: GitWorktrees.RemovalPlan, evidence: CleanupEvidence?,
-        includeClosedUnmerged: Boolean, stillOpen: Boolean,
+    private suspend fun removalProjection(
+        entry: GitWorktree, plan: GitWorktrees.RemovalPlan, cleanupEvidence: CleanupEvidence?,
+        includeClosedUnmerged: Boolean, modality: ModalityState = ModalityState.any(),
     ): JsonObject {
+        val stillOpen = onEdt(modality) { overlapsOpenProject(Path.of(plan.directory)) }
+        val evidence = if (cleanupEvidence != null &&
+            (entry.directory != plan.directory || entry.head != plan.head || entry.branch != plan.branch)) {
+            CleanupEvidence("BLOCKED", "Worktree source identity changed during cleanup inspection; Refresh.", "")
+        } else cleanupEvidence
         val options = plan.options
         val kind = evidence?.kind ?: "NONE"
         val result = gson.toJsonTree(plan).asJsonObject

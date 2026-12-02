@@ -54,7 +54,7 @@ class GithubWorktreeStatusProviderTest : TestCase() {
         val status = githubStatusFailure("Choose account", "Select the project default GitHub account; multiple accounts match github.com")
         assertEquals("Choose account", status.label)
         assertTrue(status.details.contains("multiple accounts"))
-        assertTrue(status.details.contains("Refresh"))
+        assertTrue(status.details.contains("Fetch"))
         assertTrue(status.details.contains("IDE GitHub plugin"))
         assertTrue(status.details.contains("Settings > Version Control > GitHub"))
         assertTrue(status.details.contains("gh CLI login is not used"))

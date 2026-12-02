@@ -35,7 +35,6 @@ import java.awt.event.MouseEvent
 import java.nio.file.Files
 import java.nio.file.Path
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JLabel
@@ -52,7 +51,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             val children = popup.getChildren(null)
             assertEquals(4, children.count { it is Separator })
             val actions = children.filterNot { it is Separator }
-            assertEquals(if (SystemInfoRt.isMac) 9 else 7, actions.size)
+            assertEquals(if (SystemInfoRt.isMac) 10 else 8, actions.size)
             val expected = buildList {
                 add("Create Worktree…")
                 add("Open Worktree")
@@ -63,7 +62,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             }
             assertEquals(expected, actions.take(expected.size).map { it.templatePresentation.text })
             assertTrue(actions[expected.size].templatePresentation.text.orEmpty().contains("Prune", ignoreCase = true))
-            assertEquals(listOf("Remove Worktrees…", "Refresh"), actions.takeLast(2).map { it.templatePresentation.text })
+            assertEquals(listOf("Remove Worktrees…", "Refresh", "Fetch"), actions.takeLast(3).map { it.templatePresentation.text })
             assertEquals(1, actions.count { it.templatePresentation.text.orEmpty().contains("Lock Worktree") })
             assertEquals(1, actions.count { it.templatePresentation.text == "Remove Worktrees…" })
             val repositories = panel.javaClass.getDeclaredField("repositories").apply { isAccessible = true }.get(panel) as javax.swing.JComboBox<*>
@@ -296,7 +295,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
         }
     }
 
-    fun testEveryLocalStatusAppearsBeforeDelayedReviewsAndSurvivesReviewFailure() {
+    fun testRefreshStaysLocalDuringExplicitFetchAndCancelStopsOutstandingReviews() {
         val directory = project.basePath!!
         val linkedRoot = Files.createTempDirectory("worktree-local-first")
         val linked = linkedRoot.resolve("linked")
@@ -308,16 +307,19 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
         val active = AtomicInteger()
         val reads = AtomicInteger()
         val peak = AtomicInteger()
-        val fail = AtomicBoolean()
+        val remote = linkedRoot.resolve("remote.git")
         var panel: WorktreeLifecyclePanel? = null
         var secondPanel: WorktreeLifecyclePanel? = null
         try {
             PlatformTestUtil.waitForFuture(application.executeOnPooledThread<Unit> {
                 Files.createDirectories(Path.of(directory))
+                val init = CapturingProcessHandler(GeneralCommandLine(listOf("git", "init", "--bare", remote.toString()))).runProcess(10_000)
+                assertEquals(init.stderr, 0, init.exitCode)
                 for (arguments in listOf(
                     listOf("init", "--initial-branch=local-first"),
                     listOf("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                         "commit", "--allow-empty", "-m", "Initial"),
+                    listOf("remote", "add", "origin", remote.toString()),
                     listOf("worktree", "add", "-b", "linked", linked.toString()),
                 ) + (1..4).map { listOf("worktree", "add", "-b", "linked-$it", linkedRoot.resolve("linked-$it").toString()) }) {
                     val result = CapturingProcessHandler(GeneralCommandLine(listOf("git", "-C", directory) + arguments)).runProcess(10_000)
@@ -340,7 +342,6 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                     if (count == 4) started.complete(Unit)
                     try {
                         if (completesFirst) releaseOne.await() else release.await()
-                        if (fail.get()) throw IOException("Review offline")
                         return WorktreeReviewStatus("Open #42", "Review snapshot", icon = AllIcons.Vcs.Branch)
                     } finally { active.decrementAndGet() }
                 }
@@ -352,20 +353,34 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             assertTrue(view.isShowing)
             val busy = view.javaClass.getDeclaredField("busy").apply { isAccessible = true }
             val inventory = view.javaClass.getDeclaredField("inventory").apply { isAccessible = true }
-            fun refreshing() = (inventory.get(view) as? WorktreeInventory)?.snapshots?.value?.refreshing == true
-            PlatformTestUtil.waitWithEventsDispatching("Four review requests overlap", { started.isCompleted }, 10)
-            assertTrue(refreshing())
+            val actions = (view.javaClass.getDeclaredField("actions").apply { isAccessible = true }.get(view) as DefaultActionGroup).getChildren(null)
+            fun perform(name: String) = actions.single { it.templatePresentation.text == name }.actionPerformed(
+                AnActionEvent.createFromDataContext("test", null, DataContext { null })
+            )
+            PlatformTestUtil.waitWithEventsDispatching("Initial local scan finishes", { !busy.getBoolean(view) }, 10)
+            assertEquals(0, reads.get())
+            assertEquals("Not checked", view.table.model.getValueAt(0, 2))
+            perform("Fetch")
+            PlatformTestUtil.waitWithEventsDispatching("Explicit Fetch starts concurrent reviews", { started.isCompleted }, 10)
+            assertTrue(busy.getBoolean(view))
             assertEquals(6, view.table.rowCount)
             val linkedRow = (0 until view.table.rowCount).single { view.table.model.getValueAt(it, 0) == "linked" }
             val firstReviewRow = (0 until view.table.rowCount).single { view.table.model.getValueAt(it, 0) == firstReview.get() }
             val other = WorktreeLifecyclePanel(project)
             secondPanel = other
-            PlatformTestUtil.waitWithEventsDispatching("Second panel renders the same progressive snapshot", { other.table.rowCount == 6 }, 10)
+            PlatformTestUtil.waitWithEventsDispatching("Second panel renders the same progressive snapshot", {
+                other.table.rowCount == 6 && !busy.getBoolean(other)
+            }, 10)
             assertSame(inventory.get(view), inventory.get(other))
-            assertEquals("A second panel does not start another review refresh", 4, reads.get())
+            val shared = inventory.get(other) as WorktreeInventory
+            val initialVersion = shared.snapshots.value!!.version
+            other.javaClass.getDeclaredMethod("refresh").apply { isAccessible = true }.invoke(other)
+            PlatformTestUtil.waitWithEventsDispatching("Local refresh ends while reviews wait", {
+                shared.snapshots.value!!.version > initialVersion && !busy.getBoolean(other)
+            }, 10)
+            assertEquals("A local refresh does not start another review lookup", 4, reads.get())
             for (row in 0 until view.table.rowCount) {
                 assertTrue(view.table.model.getValueAt(row, 1).toString().startsWith("Unpublished"))
-                assertEquals("Loading…", view.table.model.getValueAt(row, 2))
             }
             assertTrue(view.table.model.getValueAt(linkedRow, 1).toString().contains("Untracked (1)"))
             fun icon(row: Int, column: Int) = (view.table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
@@ -382,30 +397,15 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             }, 10)
             Disposer.dispose(other)
             secondPanel = null
-            assertTrue(refreshing())
+            assertTrue(busy.getBoolean(view))
             assertSame(AllIcons.Vcs.Branch, icon(firstReviewRow, 2))
-            release.complete(Unit)
-            PlatformTestUtil.waitWithEventsDispatching("Reviews finish", { !refreshing() }, 10)
+            val cancel = view.javaClass.getDeclaredField("cancelTask").apply { isAccessible = true }.get(view) as javax.swing.JButton
+            cancel.doClick()
+            PlatformTestUtil.waitWithEventsDispatching("Cancel stops outstanding review calls", {
+                !busy.getBoolean(view) && active.get() == 0
+            }, 10)
             assertEquals(4, peak.get())
-            assertEquals("Open #42", view.table.model.getValueAt(linkedRow, 2))
-            assertEquals("First showing reuses the initial load", 6, reads.get())
-            view.removeNotify()
-            view.addNotify()
-            PlatformTestUtil.waitWithEventsDispatching("Showing again reconciles inventory", {
-                !refreshing() && !busy.getBoolean(view) && reads.get() >= 12
-            }, 10)
-            assertEquals(12, reads.get())
-            fail.set(true)
-            view.javaClass.getDeclaredMethod("reload", Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(view, false)
-            PlatformTestUtil.waitWithEventsDispatching("Failed reviews finish", {
-                !busy.getBoolean(view) && !refreshing() && reads.get() >= 18
-            }, 10)
             assertTrue(view.table.model.getValueAt(linkedRow, 1).toString().contains("Untracked (1)"))
-            assertEquals("Open #42 · Cached", view.table.model.getValueAt(linkedRow, 2))
-            val reviewCell = view.table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
-                view.table, view.table.model.getValueAt(linkedRow, 2), false, false, linkedRow, 2,
-            ) as JLabel
-            assertEquals("Open #42 · Cached · GitHub unavailable", reviewCell.toolTipText)
         } finally {
             releaseOne.complete(Unit)
             release.complete(Unit)

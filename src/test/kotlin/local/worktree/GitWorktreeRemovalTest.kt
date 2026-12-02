@@ -42,9 +42,9 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
             guarded = true
             throw IllegalArgumentException("Project opened during revalidation")
         }
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, "wrong", guard) }
+        assertFailsWith<IllegalArgumentException> { remove(plan, "wrong", guard) }
         assertFalse(guarded)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation, guard) }
+        assertFailsWith<IllegalArgumentException> { remove(plan, plan.confirmation, guard) }
         assertTrue(guarded)
         assertTrue(Files.isDirectory(linked))
         assertEquals(plan.head, git(repository, "rev-parse", "refs/heads/feature").trim())
@@ -66,7 +66,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertTrue(plan.untrackedFiles.isEmpty())
         assertEquals(RemovalOptions(), plan.options)
         assertFalse(plan.remoteBranchAbsent)
-        assertEquals(listOf(head), plan.unretainedCommitIds)
+        assertTrue(plan.unretainedCommitIds.isEmpty())
         assertNull(plan.unpushedCommits)
         assertTrue(plan.historyKnown)
         assertEquals(0, plan.unsafeCommits)
@@ -74,7 +74,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertEquals(before, GitWorktrees.discover(repository.toString()))
         assertTrue(Files.isDirectory(linked))
 
-        assertEquals(linked.toString(), GitWorktrees.remove(plan, plan.confirmation))
+        assertEquals(linked.toString(), remove(plan))
         assertFalse(Files.exists(linked))
         assertTrue(Files.isDirectory(repository))
         assertTrue(Files.isDirectory(unrelated))
@@ -91,8 +91,8 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val secondPlan = GitWorktrees.previewRemove(repository.toString(), second.toString())
         assertTrue(firstPlan.blockedCodes.isEmpty())
         assertTrue(secondPlan.blockedCodes.isEmpty())
-        assertEquals(first.toString(), GitWorktrees.remove(firstPlan, firstPlan.confirmation))
-        assertEquals(second.toString(), GitWorktrees.remove(secondPlan, secondPlan.confirmation))
+        assertEquals(first.toString(), remove(firstPlan))
+        assertEquals(second.toString(), remove(secondPlan))
         assertFalse(Files.exists(first))
         assertFalse(Files.exists(second))
         assertEquals(firstPlan.head, git(repository, "rev-parse", "refs/heads/first").trim())
@@ -108,7 +108,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         git(repository, "worktree", "lock", linked.toString())
         val fresh = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertTrue(GitWorktrees.RemovalBlockReason.LOCKED in fresh.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(stale, stale.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(stale) }
         assertTrue(Files.isDirectory(linked))
         assertEquals(stale.head, git(repository, "rev-parse", "refs/heads/feature").trim())
     }
@@ -128,7 +128,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertEquals(0, plan.unsafeCommits)
         assertTrue(plan.historyKnown)
         assertTrue(plan.blockedCodes.isEmpty())
-        GitWorktrees.remove(plan, plan.confirmation)
+        remove(plan)
         assertEquals(plan.head, git(repository, "rev-parse", "refs/heads/feature").trim())
     }
 
@@ -140,7 +140,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertBlocked(repository, linked, RemovalBlockReason.LOCKED)
         val forced = GitWorktrees.previewRemove(repository.toString(), linked.toString(), RemovalOptions(deleteLocalChanges = true))
         assertTrue(RemovalBlockReason.LOCKED in forced.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(forced, forced.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(forced) }
         val foreign = initializeRepository("foreign")
         assertBlocked(repository, foreign, RemovalBlockReason.FOREIGN_WORKTREE)
         val ordinary = Files.createDirectory(temporary.resolve("ordinary"))
@@ -170,12 +170,10 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertFalse(plan.untrackedFiles.any { it.startsWith("ignored/") })
         assertTrue(RemovalBlockReason.TRACKED_CHANGES in plan.blockedCodes)
         assertTrue(RemovalBlockReason.UNTRACKED_FILES in plan.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         assertEquals("ignored but valuable\n", Files.readString(linked.resolve("ignored/valuable.txt")))
         // Even a caller-modified preview cannot bypass the freshly recomputed safety decision.
-        assertFailsWith<IllegalArgumentException> {
-            GitWorktrees.remove(plan.copy(blockedReasons = emptyList(), blockedCodes = emptyList()), plan.confirmation)
-        }
+        assertFailsWith<IllegalArgumentException> { remove(plan.copy(blockedReasons = emptyList(), blockedCodes = emptyList())) }
     }
 
     fun testDetachedCommitsRequirePersistentRefNotAnotherWorktreeOrReflog() = runBlocking {
@@ -193,13 +191,13 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertTrue(plan.historyKnown)
         assertEquals(1, plan.unsafeCommits)
         assertTrue(RemovalBlockReason.UNRETAINED_COMMITS in plan.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         val forced = GitWorktrees.previewRemove(repository.toString(), linked.toString(),
             RemovalOptions(deleteLocalBranch = true, deleteLocalChanges = true))
         assertTrue(RemovalBlockReason.UNRETAINED_COMMITS in forced.blockedCodes)
         assertTrue(RemovalBlockReason.BRANCH_REQUIRED in forced.blockedCodes)
         assertEquals(listOf(head), forced.unretainedCommitIds)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(forced, forced.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(forced) }
         git(repository, "tag", "retained", head)
         val retained = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertEquals(0, retained.unsafeCommits)
@@ -209,7 +207,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val customRef = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertEquals(0, customRef.unsafeCommits)
         assertTrue(customRef.blockedCodes.isEmpty())
-        GitWorktrees.remove(customRef, customRef.confirmation)
+        remove(customRef)
         assertTrue(Files.isDirectory(other))
         assertEquals(head, git(repository, "rev-parse", "refs/archive/retained").trim())
     }
@@ -223,13 +221,13 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         Files.createSymbolicLink(linked.resolve(".git"), foreign.resolve(".git"))
         val changed = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertTrue(RemovalBlockReason.REPOSITORY_IDENTITY_MISMATCH in changed.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(changed, changed.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
+        assertFailsWith<IllegalArgumentException> { remove(changed) }
         assertTrue(Files.isDirectory(linked))
         assertTrue(Files.isDirectory(foreign))
     }
 
-    fun testMissingConfiguredUpstreamIsUnknownHistoryNotZeroUnpushed() = runBlocking {
+    fun testMissingCachedUpstreamDoesNotMakeRetainedCommitsUnsafe() = runBlocking {
         val repository = initializeRepository("repository")
         val linked = addWorktree(repository, "feature", "linked")
         git(repository, "remote", "add", "origin", temporary.resolve("offline-remote").toString())
@@ -237,11 +235,12 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         git(repository, "config", "branch.feature.merge", "refs/heads/not-fetched")
         val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertNull(plan.unpushedCommits)
-        assertNull(plan.unsafeCommits)
-        assertFalse(plan.historyKnown)
-        assertTrue(RemovalBlockReason.HISTORY_UNKNOWN in plan.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
-        assertTrue(Files.isDirectory(linked))
+        assertEquals(0, plan.unsafeCommits)
+        assertTrue(plan.historyKnown)
+        assertTrue(plan.blockedReasons.toString(), plan.blockedCodes.isEmpty())
+        remove(plan)
+        assertFalse(Files.exists(linked))
+        assertEquals(plan.head, git(repository, "rev-parse", "refs/heads/feature").trim())
     }
 
     fun testUnreadableStatusAndUnavailableInventoryFailClosed() = runBlocking {
@@ -251,7 +250,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         Files.writeString(index, "not a Git index")
         val corrupt = GitWorktrees.previewRemove(repository.toString(), linked.toString())
         assertTrue(RemovalBlockReason.STATUS_UNKNOWN in corrupt.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(corrupt, corrupt.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(corrupt) }
         val settings = GitVcsApplicationSettings.getInstance()
         val previous = settings.savedPathToGit
         val manager = GitExecutableManager.getInstance()
@@ -263,7 +262,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
             assertNull(unavailable.unpushedCommits)
             assertTrue(RemovalBlockReason.REPOSITORY_IDENTITY_UNKNOWN in unavailable.blockedCodes)
             assertTrue(RemovalBlockReason.INVENTORY_UNKNOWN in unavailable.blockedCodes)
-            assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(unavailable, unavailable.confirmation) }
+            assertFailsWith<IllegalArgumentException> { remove(unavailable) }
         } finally {
             settings.setPathToGit(previous)
             manager.dropExecutableCache()
@@ -275,24 +274,24 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val repository = initializeRepository("repository")
         val linked = addWorktree(repository, "feature", "linked")
         val unrelated = addWorktree(repository, "unrelated", "unrelated")
-        val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString())
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, "wrong") }
-        val other = GitWorktrees.previewRemove(repository.toString(), unrelated.toString())
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(other, plan.confirmation) }
-        assertFailsWith<IllegalArgumentException> {
-            GitWorktrees.remove(plan.copy(directory = unrelated.toString()), plan.confirmation)
-        }
+        addRemote(repository, "origin")
+        val options = RemovalOptions(deleteLocalBranch = true)
+        val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
+        assertFailsWith<IllegalArgumentException> { remove(plan, "wrong") }
+        val other = GitWorktrees.previewRemove(repository.toString(), unrelated.toString(), options)
+        assertFailsWith<IllegalArgumentException> { remove(other, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan.copy(directory = unrelated.toString())) }
         val file = Files.writeString(linked.resolve("new-file"), "new content")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         Files.delete(file)
         commit(linked, "HEAD changed")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
-        val advanced = GitWorktrees.previewRemove(repository.toString(), linked.toString())
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
+        val advanced = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         git(repository, "tag", "new-persistent-ref", advanced.head!!)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(advanced, advanced.confirmation) }
-        val tagged = GitWorktrees.previewRemove(repository.toString(), linked.toString())
+        assertFailsWith<IllegalArgumentException> { remove(advanced) }
+        val tagged = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         git(repository, "worktree", "lock", linked.toString())
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(tagged, tagged.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(tagged) }
         assertTrue(Files.isDirectory(linked))
         assertTrue(Files.isDirectory(unrelated))
     }
@@ -305,7 +304,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         Files.move(repository.resolve(".git"), originalGit)
         git(repository, "init", "--initial-branch=main")
         commit(repository, "different repository")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         assertTrue(Files.isDirectory(linked))
         assertTrue(Files.isDirectory(originalGit))
     }
@@ -321,24 +320,22 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertFalse(present.remoteBranchAbsent)
         assertTrue("refs/heads/remote-feature" in present.remoteBranchDetails)
         assertTrue(RemovalBlockReason.REMOTE_BRANCH_PRESENT in present.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(present, present.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(present) }
         // Leave the cached tracking ref behind: only a live query proves absence.
         git(remote, "update-ref", "-d", "refs/heads/remote-feature")
         commit(linked, "unpublished local commit")
         val head = git(linked, "rev-parse", "HEAD").trim()
         val retained = GitWorktrees.previewRemove(repository.toString(), linked.toString())
-        assertTrue(retained.remoteBranchAbsent)
+        assertFalse(retained.remoteBranchAbsent)
         assertEquals(0, retained.unsafeCommits)
-        assertEquals(listOf(head), retained.unretainedCommitIds)
+        assertTrue(retained.unretainedCommitIds.isEmpty())
         val selected = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         assertEquals(options, selected.options)
         assertEquals(1, selected.unsafeCommits)
         assertEquals(listOf(head), selected.unretainedCommitIds)
         assertTrue(selected.blockedReasons.toString(), selected.blockedCodes.isEmpty())
-        assertFailsWith<IllegalArgumentException> {
-            GitWorktrees.remove(retained.copy(options = options), retained.confirmation)
-        }
-        assertEquals(linked.toString(), GitWorktrees.remove(selected, selected.confirmation))
+        assertFailsWith<IllegalArgumentException> { remove(retained.copy(options = options)) }
+        assertEquals(linked.toString(), remove(selected))
         assertEquals("", git(repository, "for-each-ref", "--format=%(refname)", "refs/heads/feature"))
         assertEquals("refs/heads/feature\n", git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/feature"))
         assertTrue(Files.isDirectory(repository))
@@ -360,18 +357,20 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertFalse(present.remoteBranchAbsent)
         assertTrue(RemovalBlockReason.REMOTE_BRANCH_PRESENT in present.blockedCodes)
         git(backup, "update-ref", "-d", "refs/heads/feature")
-        val absent = GitWorktrees.previewRemove(repository.toString(), linked.toString())
+        val absent = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         assertTrue(absent.remoteBranchAbsent)
         assertTrue("origin: refs/heads/feature is absent" in absent.remoteBranchDetails)
         assertTrue("backup: refs/heads/feature is absent" in absent.remoteBranchDetails)
+        val safe = GitWorktrees.previewRemove(repository.toString(), linked.toString())
+        assertFalse(safe.remoteBranchAbsent)
+        assertTrue(safe.blockedReasons.toString(), safe.blockedCodes.isEmpty())
         git(repository, "remote", "set-url", "backup", temporary.resolve("offline").toString())
         val unavailable = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         assertFalse(unavailable.remoteBranchAbsent)
         assertTrue(RemovalBlockReason.REMOTE_BRANCH_UNKNOWN in unavailable.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(unavailable, unavailable.confirmation) }
-        val safe = GitWorktrees.previewRemove(repository.toString(), linked.toString())
-        assertTrue(safe.blockedReasons.toString(), safe.blockedCodes.isEmpty())
-        GitWorktrees.remove(safe, safe.confirmation)
+        assertFailsWith<IllegalArgumentException> { remove(unavailable) }
+        // An unrelated remote configuration change does not invalidate retaining the local branch.
+        remove(safe)
         assertEquals(safe.head, git(repository, "rev-parse", "refs/heads/feature").trim())
         assertEquals("", git(origin, "for-each-ref", "--format=%(refname)", "refs/heads/feature"))
     }
@@ -383,19 +382,17 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val options = RemovalOptions(deleteLocalBranch = true)
         val absent = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         git(repository, "push", "origin", "feature")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(absent, absent.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(absent) }
         git(remote, "update-ref", "-d", "refs/heads/feature")
         val beforeRemoteChange = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         val replacement = Files.createDirectory(temporary.resolve("replacement.git"))
         git(replacement, "init", "--bare")
         git(repository, "remote", "set-url", "origin", replacement.toString())
-        assertFailsWith<IllegalArgumentException> {
-            GitWorktrees.remove(beforeRemoteChange, beforeRemoteChange.confirmation)
-        }
+        assertFailsWith<IllegalArgumentException> { remove(beforeRemoteChange) }
         val beforeCommit = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         commit(linked, "later local commit")
         val head = git(linked, "rev-parse", "HEAD").trim()
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(beforeCommit, beforeCommit.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(beforeCommit) }
         assertEquals(head, git(repository, "rev-parse", "refs/heads/feature").trim())
         assertTrue(Files.isDirectory(linked))
     }
@@ -414,28 +411,36 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertTrue(plan.blockedReasons.toString(), plan.blockedCodes.isEmpty())
         val other = temporary.resolve("other")
         git(repository, "worktree", "add", "--force", other.toString(), "feature")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         val checkedOut = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         assertTrue(RemovalBlockReason.BRANCH_CHECKED_OUT in checkedOut.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(checkedOut, checkedOut.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(checkedOut) }
         assertTrue(Files.isDirectory(linked))
         assertTrue(Files.isDirectory(other))
     }
 
-    fun testVerifiedDeletedRemoteAllowsRemovalWhileRetainingLocalBranch() = runBlocking {
+    fun testCleanupBatchSharesLiveDefaultTargetButNewPhaseDoesNotReuseIt() = runBlocking {
         val repository = initializeRepository("repository")
-        val linked = addWorktree(repository, "feature", "linked")
-        addRemote(repository, "origin")
-        git(repository, "config", "branch.feature.remote", "origin")
-        git(repository, "config", "branch.feature.merge", "refs/heads/deleted")
-        val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString())
-        assertTrue(plan.remoteBranchAbsent)
-        assertTrue(plan.historyKnown)
-        assertNull(plan.unpushedCommits)
-        assertTrue(plan.blockedReasons.toString(), plan.blockedCodes.isEmpty())
-        GitWorktrees.remove(plan, plan.confirmation)
-        assertFalse(Files.exists(linked))
-        assertEquals(plan.head, git(repository, "rev-parse", "refs/heads/feature").trim())
+        val first = addWorktree(repository, "first", "first")
+        val second = addWorktree(repository, "second", "second")
+        val remote = addRemote(repository, "origin")
+        git(repository, "push", "origin", "main")
+        git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        val entries = GitWorktrees.discover(repository.toString()).associateBy { it.directory }
+        val batch = WorktreeCleanup.RemoteTargets()
+        suspend fun inspect(directory: Path, targets: WorktreeCleanup.RemoteTargets) =
+            WorktreeCleanup.preview(project, repository.toString(), entries.getValue(directory.toString()), targets)
+        assertEquals("MERGED", inspect(first, batch).kind)
+
+        commit(repository, "advance remote default")
+        git(remote, "fetch", repository.toString(), "main:main")
+        assertEquals("MERGED", inspect(second, batch).kind)
+        assertEquals("BLOCKED", inspect(second, WorktreeCleanup.RemoteTargets()).kind)
+
+        val secondConfig = temporary.resolve("second.config").toString()
+        git(repository, "config", "includeIf.onbranch:second.path", secondConfig)
+        git(repository, "config", "--file", secondConfig, "url.${temporary.resolve("different.git")}.insteadOf", remote.toString())
+        assertEquals("BLOCKED", inspect(second, batch).kind)
     }
 
     fun testDirtyDeletionRequiresExactTrackedUntrackedSymlinkAndIndexContents() = runBlocking {
@@ -449,18 +454,16 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         var plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         assertTrue(plan.blockedReasons.toString(), plan.blockedCodes.isEmpty())
         assertEquals(listOf("untracked", "untracked-link"), plan.untrackedFiles)
-        assertFailsWith<IllegalArgumentException> {
-            GitWorktrees.remove(plan.copy(options = RemovalOptions()), plan.confirmation)
-        }
+        assertFailsWith<IllegalArgumentException> { remove(plan.copy(options = RemovalOptions())) }
         for (path in listOf(tracked, untracked)) {
             Files.writeString(path, "other\n")
-            assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+            assertFailsWith<IllegalArgumentException> { remove(plan) }
             assertTrue(Files.isDirectory(linked))
             plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         }
         Files.delete(link)
         Files.createSymbolicLink(link, temporary.resolve("another"))
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         Files.writeString(tracked, "index-one\n")
         git(linked, "add", "tracked.txt")
         Files.writeString(tracked, "worktree\n")
@@ -468,10 +471,10 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         Files.writeString(tracked, "index-two\n")
         git(linked, "add", "tracked.txt")
         Files.writeString(tracked, "worktree\n")
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
         plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
         val head = plan.head
-        GitWorktrees.remove(plan, plan.confirmation)
+        remove(plan)
         assertFalse(Files.exists(linked))
         assertEquals("valuable external content", Files.readString(external))
         assertEquals(head, git(repository, "rev-parse", "refs/heads/feature").trim())
@@ -489,8 +492,8 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val secondPlan = GitWorktrees.previewRemove(repository.toString(), second.toString(), options)
         assertEquals(1, firstPlan.unretainedCommitIds.size)
         assertEquals(1, secondPlan.unretainedCommitIds.size)
-        GitWorktrees.remove(firstPlan, firstPlan.confirmation)
-        GitWorktrees.remove(secondPlan, secondPlan.confirmation)
+        remove(firstPlan)
+        remove(secondPlan)
         assertEquals("", git(repository, "for-each-ref", "--format=%(refname)", "refs/heads/first", "refs/heads/second"))
     }
 
@@ -506,8 +509,8 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val secondPlan = GitWorktrees.previewRemove(repository.toString(), second.toString(), options)
         assertTrue(firstPlan.unretainedCommitIds.isEmpty())
         assertTrue(secondPlan.unretainedCommitIds.isEmpty())
-        GitWorktrees.remove(firstPlan, firstPlan.confirmation)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(secondPlan, secondPlan.confirmation) }
+        remove(firstPlan)
+        assertFailsWith<IllegalArgumentException> { remove(secondPlan) }
         val changed = GitWorktrees.previewRemove(repository.toString(), second.toString(), options)
         assertEquals(listOf(secondPlan.head), changed.unretainedCommitIds)
         assertTrue(Files.isDirectory(second))
@@ -520,11 +523,25 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), RemovalOptions(deleteLocalBranch = true))
         val lock = Path.of(git(repository, "rev-parse", "--path-format=absolute", "--git-path", "refs/heads/feature.lock").trim())
         Files.writeString(lock, "")
-        val failure = assertFailsWith<GitWorktrees.RemovalException> { GitWorktrees.remove(plan, plan.confirmation) }
+        val failure = assertFailsWith<GitWorktrees.RemovalException> { remove(plan) }
         assertTrue(failure.message.orEmpty().contains("Worktree was removed at $linked"))
         assertTrue(failure.message.orEmpty().contains("local branch 'feature' did not complete"))
         assertFalse(Files.exists(linked))
         assertEquals(plan.head, git(repository, "rev-parse", "refs/heads/feature").trim())
+    }
+
+    fun testCompareAndDeletePreservesBranchAdvancedAfterFinalValidation() = runBlocking {
+        val repository = initializeRepository("repository")
+        val linked = addWorktree(repository, "feature", "linked")
+        addRemote(repository, "origin")
+        commit(repository, "new tip with unchanged tree")
+        val advanced = git(repository, "rev-parse", "HEAD").trim()
+        val plan = GitWorktrees.previewRemove(repository.toString(), linked.toString(), RemovalOptions(deleteLocalBranch = true))
+        assertFailsWith<GitWorktrees.RemovalException> {
+            remove(plan) { git(repository, "update-ref", "refs/heads/feature", advanced) }
+        }
+        assertFalse(Files.exists(linked))
+        assertEquals(advanced, git(repository, "rev-parse", "refs/heads/feature").trim())
     }
 
     fun testLocalUpstreamIsNotRemoteProofAndSimilarBranchMetadataIsPreserved() = runBlocking {
@@ -548,7 +565,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         assertTrue(absent.blockedReasons.toString(), absent.blockedCodes.isEmpty())
         git(repository, "config", "--remove-section", "branch.feature")
         val noOwnMetadata = GitWorktrees.previewRemove(repository.toString(), linked.toString(), options)
-        GitWorktrees.remove(noOwnMetadata, noOwnMetadata.confirmation)
+        remove(noOwnMetadata)
         assertEquals("keep", git(repository, "config", "--get", "branch.feature.extra.description").trim())
     }
 
@@ -574,7 +591,7 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
         Files.delete(linked.resolve("ignored/external"))
         Files.createSymbolicLink(linked.resolve("ignored/external"), temporary.resolve("missing"))
         assertEquals(plan, GitWorktrees.previewRemove(repository.toString(), linked.toString()))
-        GitWorktrees.remove(plan, plan.confirmation)
+        remove(plan)
         assertFalse(Files.exists(linked))
         assertEquals("after", Files.readString(valuable))
     }
@@ -598,8 +615,12 @@ class GitWorktreeRemovalTest : HeavyPlatformTestCase() {
     private suspend fun assertBlocked(repository: Path, directory: Path, reason: RemovalBlockReason) {
         val plan = GitWorktrees.previewRemove(repository.toString(), directory.toString())
         assertTrue(plan.blockedCodes.toString(), reason in plan.blockedCodes)
-        assertFailsWith<IllegalArgumentException> { GitWorktrees.remove(plan, plan.confirmation) }
+        assertFailsWith<IllegalArgumentException> { remove(plan) }
     }
+
+    private suspend fun remove(
+        plan: GitWorktrees.RemovalPlan, confirmation: String = plan.confirmation, beforeRemoval: (suspend () -> Unit)? = null,
+    ): String? = GitWorktrees.remove(plan.repositoryDirectory, plan.directory, plan.options, confirmation, beforeRemoval)
 
     private suspend fun initializeRepository(name: String): Path {
         val repository = Files.createDirectory(temporary.resolve(name))

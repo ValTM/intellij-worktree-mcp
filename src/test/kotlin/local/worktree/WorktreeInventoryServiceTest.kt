@@ -8,13 +8,16 @@ import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.testFramework.HeavyPlatformTestCase
 import git4idea.config.GitExecutableManager
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -178,7 +181,7 @@ class WorktreeInventoryServiceTest : HeavyPlatformTestCase() {
         assertTrue(unchanged.version > recovered.version)
     }
 
-    fun testSharedProgressiveStatusesReuseEvidenceOnlyForExactCheckoutIdentity() = runBlocking {
+    fun testLocalRefreshKeepsProofOnlyForExactCheckoutIdentity() = runBlocking {
         val repository = Files.createDirectory(temporary.resolve("repository"))
         git(repository, "init", "--initial-branch=main")
         git(repository, "-c", "user.name=Inventory Test", "-c", "user.email=inventory@example.invalid",
@@ -194,7 +197,7 @@ class WorktreeInventoryServiceTest : HeavyPlatformTestCase() {
             reads.incrementAndGet()
             GitWorktrees.discover(repository.toString())
         }) { AutoCloseable {} }
-        val initial = withTimeout(10_000) { inventory.refreshStatus(project, repository.toString()) }
+        val initial = withTimeout(10_000) { inventory.refreshCleanup(project, repository.toString()) }
         val row = initial.rows.single { it.entry.directory == linked.toString() }
         assertEquals("MERGED", row.status!!.cleanupKind)
         assertEquals(WorktreeIdentity(row.entry), row.status.identity)
@@ -222,6 +225,62 @@ class WorktreeInventoryServiceTest : HeavyPlatformTestCase() {
         assertEquals(WorktreeIdentity(changedRow.entry), changedRow.status!!.identity)
         assertEquals("BLOCKED", changedRow.status.cleanupKind)
         assertFalse(changed.removalCandidates(emptyList()).single { it.entry.directory == linked.toString() }.eligibility(true).selectable)
+    }
+
+    fun testCancellingExplicitLocalRefreshCancelsItsDiscoveryAndLeavesInventoryUsable() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val entry = GitWorktree("/shared", "head", "main", true, false, null, null, bare = true)
+        val inventory = WorktreeInventory(scope, {
+            if (currentCoroutineContext()[CoroutineName]?.name == "explicit") {
+                started.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            }
+            listOf(entry)
+        }) { AutoCloseable {} }
+        withTimeout(10_000) { inventory.current() }
+        val refresh = async(CoroutineName("explicit")) { inventory.refreshStatus(project, temporary.toString()) }
+        withTimeout(10_000) { started.await() }
+        refresh.cancelAndJoin()
+        withTimeout(10_000) { cancelled.await() }
+        assertFalse(inventory.snapshots.value!!.refreshing)
+        val recovered = withTimeout(10_000) { inventory.refreshStatus(project, temporary.toString()) }
+        assertEquals("Bare", recovered.rows.single().status?.syncLabel)
+    }
+
+    fun testMetadataRechecksLocalChangesAndInvalidatesProofWithoutReclassifying() = runBlocking {
+        val repository = Files.createDirectory(temporary.resolve("repository"))
+        git(repository, "init", "--initial-branch=main")
+        git(repository, "-c", "user.name=Inventory Test", "-c", "user.email=inventory@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial")
+        val head = git(repository, "rev-parse", "HEAD").trim()
+        git(repository, "remote", "add", "origin", "git@github.com:owner/repo.git")
+        git(repository, "update-ref", "refs/remotes/origin/main", head)
+        git(repository, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        val linked = temporary.resolve("linked")
+        git(repository, "worktree", "add", "-b", "feature", linked.toString())
+        val changed = CompletableDeferred<() -> Unit>()
+        val inventory = WorktreeInventory(scope, { GitWorktrees.discover(repository.toString()) }) {
+            changed.complete(it)
+            AutoCloseable {}
+        }
+        val observer = scope.launch { inventory.snapshots.collect() }
+        try {
+            val metadataChanged = withTimeout(10_000) { changed.await() }
+            fun WorktreeInventorySnapshot.linkedRow() = rows.single { it.entry.directory == linked.toString() }
+            val initial = withTimeout(10_000) { inventory.refreshCleanup(project, repository.toString()) }
+            assertEquals("MERGED", initial.linkedRow().status!!.cleanupKind)
+            Files.writeString(linked.resolve("local.txt"), "keep")
+            val inventoryOnly = withTimeout(10_000) { inventory.refresh() }
+            assertFalse(inventoryOnly.linkedRow().status!!.hasLocalChanges)
+            metadataChanged()
+            val updated = withTimeout(10_000) {
+                inventory.snapshots.filterNotNull().first { it.version > inventoryOnly.version && !it.refreshing }
+            }.linkedRow()
+            assertEquals(initial.linkedRow().entry, updated.entry)
+            assertTrue(updated.status!!.hasLocalChanges)
+            assertFalse(updated.status.cleanupChecked)
+        } finally { observer.cancelAndJoin() }
     }
 
     private suspend fun refreshMetadata(common: Path) = withContext(Dispatchers.IO) {

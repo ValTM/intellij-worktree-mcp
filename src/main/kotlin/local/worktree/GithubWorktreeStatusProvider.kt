@@ -44,7 +44,7 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
             val remotes = repository.remotes
             val remote = if (remoteName != null) remotes.singleOrNull { it.name == remoteName }
             else remotes.singleOrNull { it.name == "origin" } ?: remotes.singleOrNull()
-            if (remote == null) return WorktreeReviewStatus("Unavailable", "Choose an upstream remote (or an unambiguous origin) and Refresh to locate the review.", icon = AllIcons.General.Warning)
+            if (remote == null) return WorktreeReviewStatus("Unavailable", "Choose an upstream remote (or an unambiguous origin) and Fetch to locate the review.", icon = AllIcons.General.Warning)
             val accounts = GithubAuthenticationManager.getInstance().getAccounts()
             val mapping = project.service<GHHostedRepositoriesManager>().knownRepositoriesState.value.singleOrNull {
                 it.gitRepository == repository && it.gitRemote == remote
@@ -91,7 +91,7 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
                 val open = numbers(GithubIssueState.open)
                 val closed = numbers(GithubIssueState.closed)
                 val candidates = (open + closed).distinct().sortedDescending()
-                if (candidates.isEmpty()) WorktreeReviewStatus("No PR", "No pull request for $headFilter in $coordinates. Click Refresh to query GitHub again.", icon = AllIcons.General.Remove)
+                if (candidates.isEmpty()) WorktreeReviewStatus("No PR", "No pull request for $headFilter in $coordinates. Click Fetch to query GitHub again.", icon = AllIcons.General.Remove)
                 else {
                     val path = coordinates.repositoryPath
                     val reviews = candidates.map { number ->
@@ -154,7 +154,7 @@ internal fun githubReviewAccount(
 internal fun githubStatusFailure(label: String, reason: String): WorktreeReviewStatus {
     val accountHelp = if (label == "Login required" || label == "Choose account")
         " Configure the IDE GitHub plugin in Settings > Version Control > GitHub; gh CLI login is not used." else ""
-    val message = "GitHub status unavailable: ${reason.trimEnd('.')}.$accountHelp Click Refresh to retry."
+    val message = "GitHub status unavailable: ${reason.trimEnd('.')}.$accountHelp Click Fetch to retry."
     return WorktreeReviewStatus(label, message, error = message, icon = AllIcons.General.Warning)
 }
 

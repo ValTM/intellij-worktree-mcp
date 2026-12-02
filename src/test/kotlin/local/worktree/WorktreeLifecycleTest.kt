@@ -657,18 +657,6 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         } finally { dialog.disposeIfNeeded() }
     }
 
-    fun testCleanupOpeningRefreshesOnlyMissingOrUnresolvedAccountSnapshots() {
-        val entry = candidate("/repo").entry
-        fun snapshot(label: String, error: String? = null) = WorktreeInventorySnapshot(listOf(entry), null, 1,
-            listOf(WorktreeStatusSnapshot(entry, WorktreeDisplayStatus("Clean", "", label, "", reviewError = error))))
-        val absent: WorktreeInventorySnapshot? = null
-        assertTrue(absent.needsRemovalStatusRefresh())
-        assertTrue(snapshot("Login required", "Account not yet loaded").needsRemovalStatusRefresh())
-        assertTrue(snapshot("Choose account", "No project default").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Merged").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Request failed", "Network unavailable").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Login required").needsRemovalStatusRefresh())
-    }
 
     fun testApplicationRemovalSurvivesPanelDisposalAndCallerCancellation() {
         val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

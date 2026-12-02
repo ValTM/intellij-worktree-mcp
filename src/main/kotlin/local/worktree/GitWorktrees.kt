@@ -230,7 +230,8 @@ internal object GitWorktrees {
                 it.bare.toString(), it.locked?.let { reason -> "locked:$reason" }.orEmpty(),
                 it.prunable?.let { reason -> "prunable:$reason" }.orEmpty()))
         }
-        WorktreeRemovalPolicy.blockers(entry, open = false).forEach { (code, reason) ->
+        val structuralBlocks = WorktreeRemovalPolicy.blockers(entry, open = false)
+        structuralBlocks.forEach { (code, reason) ->
             block(RemovalBlockReason.valueOf(code), reason)
         }
         if (options.deleteLocalBranch) {
@@ -243,8 +244,8 @@ internal object GitWorktrees {
         }
         var remoteBranchAbsent = false
         var remoteStateKnown = false
-        var remoteBranchDetails = "No attached local branch"
-        if (entry?.branch != null) {
+        var remoteBranchDetails = if (entry?.branch == null) "No attached local branch" else "Not checked; local branch is retained"
+        if (structuralBlocks.isEmpty() && options.deleteLocalBranch && entry?.branch != null) {
             remoteBranchDetails = "Remote branch absence could not be verified"
             try {
                 val config = git(repository, "config", "--null", "--list").split('\u0000').filter { it.isNotEmpty() }.map {
@@ -304,10 +305,10 @@ internal object GitWorktrees {
                     remoteBranchDetails = details.joinToString("; ")
                 }
             } catch (_: IOException) {
-                // An offline remote must not prevent the default operation, which retains the branch.
+                // Unknown remote state can never authorize branch deletion.
                 state.add("remote-absence:unknown")
             }
-            if (options.deleteLocalBranch && !remoteBranchAbsent) {
+            if (!remoteBranchAbsent) {
                 val code = if (remoteStateKnown) RemovalBlockReason.REMOTE_BRANCH_PRESENT else RemovalBlockReason.REMOTE_BRANCH_UNKNOWN
                 block(code, "Local branch deletion requires freshly verified remote branch absence: $remoteBranchDetails")
             }
@@ -316,12 +317,12 @@ internal object GitWorktrees {
         state.add(remoteBranchDetails)
         val tracked = mutableListOf<String>()
         val untracked = mutableListOf<String>()
-        val changedPaths = mutableSetOf<String>()
+        val changedPaths = if (options.deleteLocalChanges) mutableSetOf<String>() else null
         var unretained = emptyList<String>()
         var unpushed: Int? = null
         var unsafe: Int? = null
         var historyKnown = false
-        if (entry != null && !entry.bare && entry.prunable == null) {
+        if (structuralBlocks.isEmpty() && entry != null) {
             val targetCommon = observe("Target repository identity", RemovalBlockReason.TARGET_IDENTITY_UNKNOWN) {
                 state.add(Files.readAttributes(target, BasicFileAttributes::class.java).fileKey()?.toString().orEmpty())
                 Path.of(git(target, "rev-parse", "--path-format=absolute", "--git-common-dir").removeSuffix("\n")).toRealPath().toString()
@@ -347,7 +348,7 @@ internal object GitWorktrees {
                         "??" -> untracked.add(path)
                         else -> tracked.add(record)
                     }
-                    changedPaths.add(path)
+                    changedPaths?.add(path)
                     if ('R' in code || 'C' in code) {
                         if (index >= records.lastIndex) {
                             block(RemovalBlockReason.STATUS_UNKNOWN, "Worktree status is unknown: incomplete rename")
@@ -355,13 +356,13 @@ internal object GitWorktrees {
                         }
                         val source = records[index++]
                         tracked.add(source)
-                        changedPaths.add(source)
+                        changedPaths?.add(source)
                     }
                 }
                 if (status.isNotEmpty() && !status.endsWith('\u0000')) {
                     block(RemovalBlockReason.STATUS_UNKNOWN, "Worktree status is unknown: incomplete Git output")
                 }
-                observe("Worktree contents", RemovalBlockReason.STATUS_UNKNOWN) {
+                if (changedPaths != null) observe("Worktree contents", RemovalBlockReason.STATUS_UNKNOWN) {
                     // Index object IDs bind staged bytes as well as the on-disk bytes below.
                     state.add(git(target, "ls-files", "--stage", "-z"))
                     val contents = sortedSetOf<Path>()
@@ -442,20 +443,24 @@ internal object GitWorktrees {
                 if (branchRef != null && (branchRecord?.getOrNull(1) != head || !branchRecord?.getOrNull(3).isNullOrEmpty())) {
                     throw IOException("Local branch changed or is symbolic")
                 }
-                // Symbolic aliases do not retain objects after their target branch is deleted.
-                val retainedRefs = refRecords.filter { it.getOrNull(3).isNullOrEmpty() }.map { it.first() }.filter { ref ->
-                    ref != branchRef && !ref.startsWith("refs/bisect/") &&
-                        !ref.startsWith("refs/worktree/") && !ref.startsWith("refs/rewritten/")
+                if (options.deleteLocalBranch || branchRef == null) {
+                    // Symbolic aliases do not retain objects after their target branch is deleted.
+                    val retainedRefs = refRecords.filter { it.getOrNull(3).isNullOrEmpty() }.map { it.first() }.filter { ref ->
+                        ref != branchRef && !ref.startsWith("refs/bisect/") &&
+                            !ref.startsWith("refs/worktree/") && !ref.startsWith("refs/rewritten/")
+                    }
+                    unretained = git(target, "--no-replace-objects", "rev-list", "HEAD", "--not", *retainedRefs.toTypedArray(), "--")
+                        .lineSequence().filter { it.isNotEmpty() }.toList()
                 }
-                unretained = git(target, "--no-replace-objects", "rev-list", "HEAD", "--not", *retainedRefs.toTypedArray(), "--")
-                    .lineSequence().filter { it.isNotEmpty() }.toList()
-                unsafe = if (options.deleteLocalBranch || branchRef == null) unretained.size else 0
+                unsafe = unretained.size
                 val upstream = branchRecord?.getOrNull(2)?.takeIf { it.isNotEmpty() }
+                val upstreamRecord = refRecords.firstOrNull { it.firstOrNull() == upstream }
                 state.add(branchRecord?.joinToString("\u0000").orEmpty())
-                state.add(refRecords.firstOrNull { it.firstOrNull() == upstream }?.joinToString("\u0000").orEmpty())
+                state.add(upstreamRecord?.joinToString("\u0000").orEmpty())
+                // A missing tracking ref is only an unknown ahead count when the local branch stays.
                 unpushed = when {
                     upstream == null -> null
-                    remoteBranchAbsent && refRecords.none { record -> record.first() == upstream } -> null
+                    upstreamRecord == null && (!options.deleteLocalBranch || remoteBranchAbsent) -> null
                     else -> git(target, "--no-replace-objects", "rev-list", "--count", "$upstream..HEAD", "--").trim().toIntOrNull()?.takeIf { it >= 0 }
                         ?: throw IOException("Git returned an invalid commit count")
                 }
@@ -488,17 +493,19 @@ internal object GitWorktrees {
     }
 
     suspend fun remove(
-        plan: RemovalPlan,
+        repositoryDirectory: String,
+        directory: String,
+        options: RemovalOptions,
         confirmation: String,
         beforeRemoval: (suspend () -> Unit)? = null,
-    ): String = withContext(Dispatchers.IO) {
-        require(confirmation.isNotEmpty() && confirmation == plan.confirmation) { "Confirmation does not match the approved removal preview" }
-        require(plan.blockedCodes.isEmpty()) { "Removal is blocked: ${plan.blockedReasons.joinToString("; ")}" }
-        val current = previewRemove(plan.repositoryDirectory, plan.directory, plan.options)
-        require(current == plan) { "Removal state changed; obtain and approve a new preview" }
+        confirmationFor: suspend (RemovalPlan) -> String? = { it.confirmation },
+    ): String? = withContext(Dispatchers.IO) {
+        val current = previewRemove(repositoryDirectory, directory, options)
+        val expected = confirmationFor(current) ?: return@withContext null
+        require(confirmation.isNotEmpty() && confirmation == expected) { "Removal state or options changed; obtain and approve a new preview" }
         require(current.blockedCodes.isEmpty() && current.historyKnown &&
             (current.unsafeCommits == 0 || current.options.deleteLocalBranch && current.branch != null) &&
-            (!current.options.deleteLocalBranch || current.remoteBranchAbsent)) { "Removal safety could not be established" }
+            (!current.options.deleteLocalBranch || current.remoteBranchAbsent)) { "Removal is blocked: ${current.blockedReasons.joinToString("; ")}" }
         currentCoroutineContext().ensureActive()
         val repository = Path.of(current.repositoryDirectory)
         val arguments = mutableListOf("worktree", "remove")

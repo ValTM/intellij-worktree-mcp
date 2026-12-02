@@ -34,7 +34,11 @@ internal data class WorktreeDisplayStatus(
     val cleanupKind: String = "BLOCKED",
     val cleanupChecked: Boolean = false,
     val identity: WorktreeIdentity? = null,
-)
+) {
+    fun withoutCleanup(): WorktreeDisplayStatus =
+        if (!cleanupChecked && cleanupKind == "BLOCKED" && !mergedHeadCovered) this
+        else copy(cleanupKind = "BLOCKED", cleanupChecked = false, mergedHeadCovered = false)
+}
 
 internal data class WorktreeLocalStatus(
     val entry: GitWorktree,
@@ -94,10 +98,10 @@ internal fun reviewSummary(
     }
     val proof = if (merged) {
         if (mergeProof != null) " Source HEAD ${mergeProof.head} must still be verified against ${mergeProof.baseRepository}:${mergeProof.baseBranch}."
-        else " GitHub did not return a complete merge target proof; cleanup is unavailable. Check the GitHub remote and Refresh."
+        else " GitHub did not return a complete merge target proof; cleanup is unavailable. Check the GitHub remote and Fetch."
     } else if (state == "closed") " Closed without merging; no merge coverage." else ""
     return WorktreeReviewStatus(
-        "$label #$number", "$label pull request #$number: $title.$proof GitHub snapshot; click Refresh to update.",
+        "$label #$number", "$label pull request #$number: $title.$proof GitHub snapshot; click Fetch to update.",
         url, mergeProof.takeIf { merged },
         icon = when {
             merged -> AllIcons.Vcs.Merge
@@ -110,8 +114,7 @@ internal fun reviewSummary(
 
 
 internal object WorktreeStatusReader {
-    suspend fun read(project: Project, repositoryDirectory: String, entry: GitWorktree): WorktreeDisplayStatus =
-        readReview(project, repositoryDirectory, readLocal(entry))
+    private const val REVIEW_NOT_CHECKED = "Not checked"
 
     suspend fun readLocal(entry: GitWorktree): WorktreeLocalStatus = withContext(Dispatchers.IO) {
         fun snapshot(status: WorktreeDisplayStatus) = WorktreeLocalStatus(entry, status.copy(identity = WorktreeIdentity(entry)))
@@ -127,14 +130,17 @@ internal object WorktreeStatusReader {
             if (head != entry.head || branch != (entry.branch?.let { "refs/heads/$it" } ?: "HEAD")) {
                 throw IOException("Worktree HEAD changed during inspection; click Refresh.")
             }
-            val porcelain = GitWorktrees.git(directory, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+            // Read-only status must not refresh the index and wake the inventory watcher again.
+            val porcelain = GitWorktrees.git(directory, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
             val dirty = dirtySummary(porcelain)
-            val refs = GitWorktrees.git(directory, "for-each-ref", "--format=%(refname)%00%(upstream)%00%(upstream:remotename)")
-                .lineSequence().filter { it.isNotEmpty() }.map { it.split('\u0000') }.toList()
+            val detached = entry.detached || entry.branch == null
+            val refs = if (detached) emptyList() else
+                GitWorktrees.git(directory, "for-each-ref", "--format=%(refname)%00%(upstream)%00%(upstream:remotename)")
+                    .lineSequence().filter { it.isNotEmpty() }.map { it.split('\u0000') }.toList()
             val local = refs.singleOrNull { it[0] == "refs/heads/${entry.branch}" }
             val upstream = local?.getOrNull(1)?.takeIf { it.isNotEmpty() }
             val remoteName = local?.getOrNull(2)?.takeIf { it.isNotEmpty() && it != "." }
-            val published = entry.branch != null && refs.any {
+            val published = !detached && refs.any {
                 it[0].startsWith("refs/remotes/") && it[0].substringAfter("refs/remotes/").substringAfter('/') == entry.branch
             }
             val upstreamExists = upstream != null && refs.any { it[0] == upstream }
@@ -142,17 +148,15 @@ internal object WorktreeStatusReader {
                 GitWorktrees.git(directory, "rev-list", "--left-right", "--count", "$head...$upstream", "--")
                     .trim().split(Regex("\\s+")).map { it.toInt() }.also { require(it.size == 2) }
             } else null
-            val sync = syncSummary(entry.detached, upstream, upstreamExists, published, counts?.get(0), counts?.get(1))
-            val detached = entry.detached || entry.branch == null
+            val sync = syncSummary(detached, upstream, upstreamExists, published, counts?.get(0), counts?.get(1))
             val locked = entry.locked?.let { "Locked${if (it.isEmpty()) "" else ": $it"}. " }.orEmpty()
             val label = listOfNotNull(if (entry.locked != null) "Locked" else null, sync.first, dirty.takeIf { it != "Clean" }).joinToString(" · ")
             WorktreeLocalStatus(entry, WorktreeDisplayStatus(
-                label, locked + sync.second + " Working tree: $dirty. Remote counts use local refs; click Refresh to fetch.",
-                if (detached) "—" else "Loading…",
-                if (detached) "Detached HEAD has no branch review." else "Loading pull request status.",
+                label, locked + sync.second + " Working tree: $dirty. Remote counts use local refs; click Fetch to update them.",
+                if (detached) "—" else REVIEW_NOT_CHECKED,
+                if (detached) "Detached HEAD has no branch review." else "Use Fetch to check pull requests.",
                 syncIcon = sync.third,
-                reviewIcon = if (detached) AllIcons.General.Remove else AllIcons.Actions.Refresh,
-                reviewLoading = !detached,
+                reviewIcon = AllIcons.General.Remove,
                 hasLocalChanges = porcelain.isNotEmpty(),
                 localStatusKnown = true,
                 identity = WorktreeIdentity(entry),
@@ -168,33 +172,35 @@ internal object WorktreeStatusReader {
         }
     }
 
-    suspend fun readReview(project: Project, repositoryDirectory: String, local: WorktreeLocalStatus): WorktreeDisplayStatus =
-        withContext(Dispatchers.IO) {
+    suspend fun readReview(
+        project: Project, repositoryDirectory: String, local: WorktreeLocalStatus, cleanup: Boolean = false,
+    ): WorktreeDisplayStatus = withContext(Dispatchers.IO) {
             if (!local.readable) return@withContext local.status
             val entry = local.entry
             val directory = Path.of(entry.directory)
             try {
-                val repository = repository(project, repositoryDirectory)
-                val review = when {
-                    entry.detached || entry.branch == null -> WorktreeReviewStatus("—", "Detached HEAD has no branch review.", icon = AllIcons.General.Remove)
-                    repository == null -> WorktreeReviewStatus("Unavailable", "Open the repository as an IDE Git root, then Refresh.", icon = AllIcons.General.Warning)
-                    else -> project.getService(WorktreeReviewStatusProvider::class.java)?.read(repository, local.remoteName, entry.branch!!)
+                val review = if (entry.detached || entry.branch == null) {
+                    WorktreeReviewStatus("—", "Detached HEAD has no branch review.", icon = AllIcons.General.Remove)
+                } else {
+                    val repository = repository(project, repositoryDirectory)
+                    if (repository == null) WorktreeReviewStatus("Unavailable", "Open the repository as an IDE Git root, then Fetch.", icon = AllIcons.General.Warning)
+                    else project.getService(WorktreeReviewStatusProvider::class.java)?.read(repository, local.remoteName, entry.branch)
                         ?: WorktreeReviewStatus("Unavailable", "Enable the GitHub plugin for pull request status. Git operations remain available.", icon = AllIcons.General.Warning)
                 }
                 // Advisory local proof only; destructive cleanup still checks the live default target.
-                val coverage = if (entry.locked == null && entry.prunable == null) {
+                val coverage = if (cleanup && !entry.main && entry.locked == null && entry.prunable == null) {
                     WorktreeCleanup.localEvidence(directory, entry.head!!, entry.branch, review)
-                } else CleanupEvidence("BLOCKED", "", "")
-                // Revalidate after the slow provider and coverage work; never bless a newer HEAD.
+                } else null
+                // Revalidate after the slow provider or coverage work; never bless a newer HEAD.
                 val unchanged = GitWorktrees.git(directory, "rev-parse", "--verify", "HEAD^{commit}").trim() == entry.head &&
                     GitWorktrees.git(directory, "rev-parse", "--symbolic-full-name", "HEAD").trim() == (entry.branch?.let { "refs/heads/$it" } ?: "HEAD")
                 local.status.copy(
                     reviewLabel = review.label,
-                    reviewDetails = listOf(review.details, coverage.details).filter { it.isNotEmpty() }.joinToString(" "),
+                    reviewDetails = review.details,
                     reviewUrl = review.url,
-                    mergedHeadCovered = coverage.kind == "MERGED" && unchanged && local.clean,
-                    cleanupKind = if (unchanged) coverage.kind else "BLOCKED",
-                    cleanupChecked = unchanged && coverage.fingerprint.isNotEmpty(),
+                    mergedHeadCovered = coverage?.kind == "MERGED" && unchanged && local.clean,
+                    cleanupKind = if (unchanged) coverage?.kind ?: "BLOCKED" else "BLOCKED",
+                    cleanupChecked = unchanged && coverage?.fingerprint?.isNotEmpty() == true,
                     error = if (!unchanged) "Worktree HEAD changed during inspection; click Refresh." else null,
                     reviewError = review.error,
                     reviewIcon = review.icon,
@@ -213,15 +219,29 @@ internal object WorktreeStatusReader {
             }
         }
 
+    fun withReview(status: WorktreeDisplayStatus, review: WorktreeDisplayStatus): WorktreeDisplayStatus =
+        review.copy(
+            syncLabel = status.syncLabel, syncDetails = status.syncDetails, syncIcon = status.syncIcon,
+            hasLocalChanges = status.hasLocalChanges, localStatusKnown = status.localStatusKnown,
+            mergedHeadCovered = review.cleanupKind == "MERGED" && !status.hasLocalChanges,
+        )
+
     fun retainReview(status: WorktreeDisplayStatus, previous: WorktreeDisplayStatus?): WorktreeDisplayStatus {
-        if (previous == null || status.identity == null || status.identity != previous.identity || status.error != null ||
-            (previous.reviewLoading && !previous.reviewCached) ||
-            (previous.reviewError != null && !previous.reviewCached && previous.cleanupKind == "BLOCKED")) return status
+        if (previous == null || status.identity == null || status.identity != previous.identity ||
+            status.error != null || previous.error != null) return status
+        val loading = status.reviewError == null && (status.reviewLoading || previous.reviewLoading)
+        if (previous.reviewLabel == REVIEW_NOT_CHECKED || (previous.reviewLabel == "—" && !previous.cleanupChecked) ||
+            (status.reviewError != null && previous.reviewError != null && !previous.reviewCached)) {
+            return if (loading == status.reviewLoading) status else status.copy(reviewLoading = loading)
+        }
+        val cleanup = if (status.cleanupChecked) status else previous
         return status.copy(
             reviewLabel = previous.reviewLabel, reviewDetails = previous.reviewDetails, reviewUrl = previous.reviewUrl,
-            reviewCached = true, mergedHeadCovered = previous.cleanupKind == "MERGED" && !status.hasLocalChanges,
-            cleanupKind = previous.cleanupKind,
-            cleanupChecked = previous.cleanupChecked,
+            reviewCached = previous.reviewLabel != "—" && (previous.reviewCached || previous.reviewError == null),
+            reviewLoading = loading, reviewError = status.reviewError ?: previous.reviewError,
+            reviewIcon = if (status.reviewError != null) status.reviewIcon else previous.reviewIcon,
+            mergedHeadCovered = cleanup.cleanupKind == "MERGED" && !status.hasLocalChanges,
+            cleanupKind = cleanup.cleanupKind, cleanupChecked = cleanup.cleanupChecked,
         )
     }
 
@@ -249,8 +269,8 @@ internal object WorktreeStatusReader {
     ): Triple<String, String, Icon> = when {
         detached -> Triple("Detached", "HEAD is detached; no upstream comparison is available.", AllIcons.Vcs.CommitNode)
         upstream == null && published -> Triple("No upstream", "A remote branch with this name exists, but this local branch has no configured upstream.", AllIcons.Vcs.Branch)
-        upstream == null -> Triple("Unpublished", "No upstream or same-name remote-tracking branch is known locally. Refresh to check remote publication.", AllIcons.Actions.Upload)
-        !upstreamExists -> Triple("Upstream gone", "Configured upstream $upstream is absent locally. Refresh or choose a new upstream.", AllIcons.General.Warning)
+        upstream == null -> Triple("Unpublished", "No upstream or same-name remote-tracking branch is known locally. Fetch to check remote publication.", AllIcons.Actions.Upload)
+        !upstreamExists -> Triple("Upstream gone", "Configured upstream $upstream is absent locally. Fetch or choose a new upstream.", AllIcons.General.Warning)
         ahead == null || behind == null -> Triple("Unknown", "Upstream commit counts could not be read.", AllIcons.General.Warning)
         ahead > 0 && behind > 0 -> Triple("Diverged ↑$ahead ↓$behind", "$ahead local and $behind upstream-only commits relative to $upstream.", RowIcon(AllIcons.General.ArrowUp, AllIcons.General.ArrowDown))
         ahead > 0 -> Triple("Ahead ↑$ahead", "$ahead local commits are not in $upstream.", AllIcons.General.ArrowUp)

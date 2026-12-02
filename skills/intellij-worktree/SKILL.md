@@ -1,6 +1,6 @@
 ---
 name: intellij-worktree
-description: Open/reuse IntelliJ Platform projects, optionally merge windows, close exact projects, or find and run project-scoped IDE actions.
+description: Discover, create and safely remove Git worktrees; open/reuse IntelliJ Platform projects, merge windows, close exact projects, or run project-scoped IDE actions.
 compatibility: macOS; Worktree Lifecycle MCP plugin and connected JetBrains MCP server.
 ---
 
@@ -10,6 +10,9 @@ Use mounted MCP tools and their current schemas. Paths must be existing canonica
 
 ## Operations
 
+- `worktree_discover(repository)` — local Git worktree inventory, including unopened and prunable worktrees; does not fetch or select a project.
+- `worktree_create_preview` → `worktree_create` — supply an explicit repository, destination, branch and starting ref. Show the resolved preview and obtain approval before applying its confirmation token with identical options. Creation does not install dependencies or open the project.
+- `worktree_remove_preview` → `worktree_remove` — preview exact directories and options, show affected files/branches and obtain explicit approval before applying the returned confirmation tokens. Cleanup requires fresh remote/merge evidence; closed-unmerged cleanup, local branch deletion and discarding local changes require explicit opt-in. Never infer deletion permission from a cleanup candidate or bypass main, locked or open-project blockers. Changed state requires a fresh preview and approval.
 - `worktree_status()` — open-project inventory. Track pre-existing/shared versus task-opened projects in task context.
 - `worktree_open(directory, merge=false, targetDirectory?)` — open or reuse; no duplicate to activate a tab. For open+merge use `merge=true`, not two separate calls.
 - `worktree_merge(targetDirectory?)` — explicitly authorized **Merge All eligible windows**, not a selected pair. Target defaults to the last-active IDE project captured before opening; explicit target must already be open. Reuse still honors merge. Open+merge without a prior target only opens; standalone merge with nothing to combine is a no-op. A disappearing target leaves the new project open without choosing a replacement.
