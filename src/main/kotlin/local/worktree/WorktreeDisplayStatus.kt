@@ -32,6 +32,7 @@ internal data class WorktreeDisplayStatus(
     val hasLocalChanges: Boolean = false,
     val localStatusKnown: Boolean = false,
     val cleanupKind: String = "BLOCKED",
+    val cleanupChecked: Boolean = false,
     val identity: WorktreeIdentity? = null,
 )
 
@@ -193,6 +194,7 @@ internal object WorktreeStatusReader {
                     reviewUrl = review.url,
                     mergedHeadCovered = coverage.kind == "MERGED" && unchanged && local.clean,
                     cleanupKind = if (unchanged) coverage.kind else "BLOCKED",
+                    cleanupChecked = unchanged && coverage.fingerprint.isNotEmpty(),
                     error = if (!unchanged) "Worktree HEAD changed during inspection; click Refresh." else null,
                     reviewError = review.error,
                     reviewIcon = review.icon,
@@ -219,6 +221,7 @@ internal object WorktreeStatusReader {
             reviewLabel = previous.reviewLabel, reviewDetails = previous.reviewDetails, reviewUrl = previous.reviewUrl,
             reviewCached = true, mergedHeadCovered = previous.cleanupKind == "MERGED" && !status.hasLocalChanges,
             cleanupKind = previous.cleanupKind,
+            cleanupChecked = previous.cleanupChecked,
         )
     }
 

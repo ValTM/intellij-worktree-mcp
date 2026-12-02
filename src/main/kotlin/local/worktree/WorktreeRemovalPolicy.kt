@@ -2,10 +2,21 @@ package local.worktree
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
 internal data class WorktreeIdentity(val directory: String, val branch: String?, val head: String?) {
     constructor(entry: GitWorktree) : this(entry.directory, entry.branch, entry.head)
+}
+
+internal fun canonicalWorktreeDirectory(directory: String): Path? = try {
+    Path.of(directory).takeIf { it.isAbsolute }?.toRealPath()?.takeIf { Files.isDirectory(it) }
+} catch (_: IOException) {
+    null
+} catch (_: InvalidPathException) {
+    null
 }
 
 internal data class WorktreeRemovalEligibility(
@@ -39,8 +50,11 @@ internal object WorktreeRemovalPolicy {
     }
 
     fun overlaps(directory: String, projectDirectories: Collection<String>): Boolean {
-        val path = Path.of(directory)
-        return projectDirectories.any { Path.of(it).let { project -> path.startsWith(project) || project.startsWith(path) } }
+        val path = canonicalWorktreeDirectory(directory) ?: Path.of(directory).toAbsolutePath().normalize()
+        return projectDirectories.any {
+            val project = canonicalWorktreeDirectory(it) ?: Path.of(it).toAbsolutePath().normalize()
+            path.startsWith(project) || project.startsWith(path)
+        }
     }
 }
 

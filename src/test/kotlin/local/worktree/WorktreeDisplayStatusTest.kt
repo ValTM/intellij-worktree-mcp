@@ -143,7 +143,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
             identity = identity, hasLocalChanges = true, localStatusKnown = true,
         )
         val previous = WorktreeDisplayStatus("In sync", "Old local snapshot", "Merged #42", "Review snapshot",
-            mergedHeadCovered = true, reviewIcon = AllIcons.Vcs.Merge, cleanupKind = "MERGED", identity = identity)
+            mergedHeadCovered = true, reviewIcon = AllIcons.Vcs.Merge, cleanupKind = "MERGED", cleanupChecked = true, identity = identity)
         val pending = WorktreeStatusReader.retainReview(local, previous)
         assertEquals(local.syncLabel, pending.syncLabel)
         assertTrue(pending.reviewLoading)
@@ -151,6 +151,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertEquals("Merged #42", pending.reviewLabel)
         assertFalse(pending.mergedHeadCovered)
         assertEquals("MERGED", pending.cleanupKind)
+        assertTrue(pending.cleanupChecked)
         val failed = WorktreeStatusReader.retainReview(local.copy(
             reviewLoading = false, reviewLabel = "Unavailable", reviewError = "Review offline",
         ), pending)
@@ -167,6 +168,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
             val invalidated = WorktreeStatusReader.retainReview(local.copy(identity = changed), previous)
             assertFalse(invalidated.reviewCached)
             assertEquals("BLOCKED", invalidated.cleanupKind)
+            assertFalse(invalidated.cleanupChecked)
         }
         assertFalse(WorktreeStatusReader.retainReview(local.copy(identity = null), previous).reviewCached)
     }
@@ -184,6 +186,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertTrue(status.error.orEmpty().contains("HEAD changed"))
         assertFalse(status.mergedHeadCovered)
         assertEquals("BLOCKED", status.cleanupKind)
+        assertFalse(status.cleanupChecked)
         assertFalse(status.reviewLoading)
     }
 
@@ -199,6 +202,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         val clean = WorktreeStatusReader.read(project, repository.toString(), entry)
         assertTrue(clean.localStatusKnown)
         assertEquals("MERGED", clean.cleanupKind)
+        assertTrue(clean.cleanupChecked)
         assertTrue(clean.mergedHeadCovered)
         withContext(Dispatchers.IO) { Files.writeString(linked.resolve("untracked.txt"), "keep") }
         val dirty = WorktreeStatusReader.read(project, repository.toString(), entry)

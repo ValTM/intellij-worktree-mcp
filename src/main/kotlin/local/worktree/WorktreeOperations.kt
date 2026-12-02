@@ -793,13 +793,7 @@ internal class WorktreeOperations {
         }
 
     private suspend fun canonical(directory: String): Path? = withContext(Dispatchers.IO) {
-        try {
-            Path.of(directory).takeIf { it.isAbsolute }?.toRealPath()?.takeIf { Files.isDirectory(it) }
-        } catch (_: IOException) {
-            null
-        } catch (_: InvalidPathException) {
-            null
-        }
+        canonicalWorktreeDirectory(directory)
     }
 
     private fun modal(): Boolean = ModalityState.current() != ModalityState.nonModal()

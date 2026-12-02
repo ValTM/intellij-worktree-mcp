@@ -261,6 +261,10 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
                 assertTrue(dialog.closeSelectedProjects.isSelected)
                 assertFalse(dialog.deleteLocalBranches.isSelected)
                 assertFalse(dialog.discardLocalChanges.isSelected)
+                assertTrue(dialog.deleteLocalBranches.isVisible)
+                assertTrue(dialog.deleteLocalBranches.parent.isVisible)
+                assertTrue(dialog.discardLocalChanges.isVisible)
+                assertTrue(dialog.discardLocalChanges.parent.isVisible)
                 assertFalse(dialog.choices[4].selected.isEnabled)
                 assertFalse(dialog.choices[5].selected.isEnabled)
                 dialog.selectAll.doClick()
@@ -277,9 +281,11 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val dirty = candidate("/worktrees/dirty", dirty = true)
         val dialog = WorktreeRemovalDialog(project, listOf(safe, dirty))
         try {
+            assertTrue(dialog.closeSelectedProjects.isVisible)
+            assertFalse(dialog.closeSelectedProjects.isEnabled)
+            assertTrue(dialog.closeSelectedProjects.text.contains("No open worktrees"))
             dialog.candidatesTable.setRowSelectionInterval(1, 1)
             assertEquals(listOf(safe.entry.directory), dialog.selectedPlans.map { it["directory"].asString })
-            assertTrue(dialog.detailsPanel.text.contains(dirty.entry.directory))
             dialog.candidatesTable.model.setValueAt(true, 1, 0)
             assertEquals(listOf(safe.entry.directory, dirty.entry.directory),
                 dialog.selectedPlans.map { it["directory"].asString })
@@ -488,6 +494,8 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertTrue(dialog.choices[1].selected.isEnabled)
             assertFalse("Enabling closure must not select the newly eligible project", dialog.choices[1].selected.isSelected)
             assertFalse(dialog.choices[2].selected.isEnabled)
+            assertTrue(dialog.candidatesTable.getValueAt(2, 2).toString().contains("Locked"))
+            assertFalse(dialog.candidatesTable.getValueAt(2, 2).toString().contains("Close first"))
             dialog.selectSafe.doClick()
             assertEquals(listOf(closed.plan(true, true).toJson()), dialog.selectedPlans)
             dialog.choices[1].selected.doClick()
@@ -496,6 +504,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertTrue(dialog.selection.deleteLocalChanges.isEmpty())
             dialog.closeSelectedProjects.doClick()
             assertFalse(dialog.choices[1].selected.isEnabled)
+            assertEquals("Local · Review · Open", dialog.candidatesTable.getValueAt(1, 2))
             assertFalse(dialog.choices[1].selected.isSelected)
             assertTrue(dialog.selection.closeProjects.isEmpty())
         } finally { dialog.disposeIfNeeded() }
@@ -532,6 +541,133 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         for (changed in listOf(entry.copy(head = "other"), entry.copy(branch = "other"), entry.copy(directory = "/other"))) {
             assertFalse(WorktreeRemovalCandidate(changed, known, open = false).eligibility(true).selectable)
         }
+    }
+
+    fun testAliasProjectPathsRemainOpenAndUnselectedAndIdentifyCurrentWorktree() {
+        val temporary = java.nio.file.Files.createTempDirectory("worktree-alias-selection").toRealPath()
+        try {
+            val directory = java.nio.file.Files.createDirectory(temporary.resolve("checkout"))
+            val nested = java.nio.file.Files.createDirectory(directory.resolve("nested"))
+            val alias = java.nio.file.Files.createSymbolicLink(temporary.resolve("alias"), directory)
+            val first = candidate(directory.toString())
+            val other = candidate(temporary.resolve("other").toString())
+            val snapshot = WorktreeInventorySnapshot(listOf(first.entry, other.entry), null, 1,
+                listOf(WorktreeStatusSnapshot(first.entry, first.status), WorktreeStatusSnapshot(other.entry, other.status)))
+            assertTrue(snapshot.removalCandidates(listOf(alias.resolve("nested").toString())).first().open)
+            assertTrue(WorktreeRemovalPolicy.overlaps(nested.toString(), listOf(alias.toString())))
+            val dialog = WorktreeRemovalDialog(project, snapshot.removalCandidates(listOf(alias.toString())), repository = alias.toString())
+            try {
+                assertTrue(dialog.closeSelectedProjects.isEnabled)
+                assertFalse(dialog.choices.first().selected.isSelected)
+                assertEquals("Current · Local · Review · Close first", dialog.candidatesTable.getValueAt(0, 2))
+                val firstCheckbox = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 0), 0, 0)
+                dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(1, 0), 1, 0)
+                assertEquals("Select for removal", firstCheckbox.accessibleContext.accessibleName)
+                dialog.closeSelectedProjects.doClick()
+                assertFalse(dialog.choices.first().selected.isEnabled)
+                assertEquals("Current · Local · Review · Open", dialog.candidatesTable.getValueAt(0, 2))
+            } finally { dialog.disposeIfNeeded() }
+        } finally { com.intellij.openapi.util.io.FileUtil.delete(temporary.toFile()) }
+    }
+
+    fun testRemovalReasonsExposeAccountFailureAndMainIdentityFromLinkedWorktree() {
+        val main = candidate("/repo").let { it.copy(entry = it.entry.copy(main = true, branch = "trunk")) }
+        val linked = candidate("/repo-feature", kind = "BLOCKED", open = true).let {
+            it.copy(status = it.status!!.copy(reviewError =
+                "Choose an account in Settings > Version Control > GitHub; then Refresh"))
+        }
+        val dialog = WorktreeRemovalDialog(project, listOf(main, linked), repository = linked.entry.directory)
+        try {
+            assertEquals("repo", dialog.repositoryLabel.text)
+            assertTrue(dialog.repositoryLabel.toolTipText.contains("Repository: /repo"))
+            assertEquals(linked.entry.branch, dialog.currentWorktreeLabel.text)
+            assertTrue(dialog.currentWorktreeLabel.toolTipText.contains("Current worktree: /repo-feature"))
+            assertNotNull(dialog.repositoryLabel.icon)
+            assertNotNull(dialog.currentWorktreeLabel.icon)
+            assertTrue(dialog.candidatesTable.getValueAt(0, 2).toString().contains("Main"))
+            val reason = dialog.candidatesTable.getValueAt(1, 2).toString()
+            assertTrue(reason.contains("Current"))
+            assertTrue(reason.contains("Unknown"))
+            assertFalse(reason.contains("Settings >"))
+            dialog.candidatesTable.setRowSelectionInterval(1, 1)
+            val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(1, 2), 1, 2) as JLabel
+            assertEquals("GitHub unavailable", renderer.toolTipText)
+            assertTrue(renderer.accessibleContext.accessibleDescription.contains("GitHub unavailable"))
+            assertFalse(reason.contains("Close first"))
+            assertFalse(dialog.choices[1].selected.isEnabled)
+            dialog.cleanupMode.doClick()
+            assertTrue(dialog.choices[1].selected.isEnabled)
+            assertFalse(dialog.choices[1].selected.isSelected)
+        } finally { dialog.disposeIfNeeded() }
+    }
+
+    fun testIdentityHeaderUsesDetachedCommitWithoutExposingPathAsVisibleText() {
+        val entry = GitWorktree("/repo-linked", "0123456789abcdef", null, false, true, null, null)
+        val header = worktreeIdentityHeader(null, entry, entry.directory, "From worktree")
+        val labels = header.components.map { it as JLabel }
+        assertEquals(listOf("Unavailable", "0123456"), labels.map { it.text })
+        assertTrue(labels[1].toolTipText.contains("From worktree: /repo-linked"))
+        assertTrue(labels[1].accessibleContext.accessibleDescription.contains(entry.head!!))
+        val first = worktreeSummaryLabel("/repo/one", "same-branch", null)
+        val second = worktreeSummaryLabel("/repo/two", "same-branch", null)
+        assertEquals(first.text, second.text)
+        assertFalse(first.toolTipText == second.toolTipText)
+        assertFalse(first.accessibleContext.accessibleDescription == second.accessibleContext.accessibleDescription)
+    }
+    fun testCleanupStateCombinesSyncReviewAndKnownMergeResult() {
+        val known = candidate("/repo-feature", kind = "BLOCKED").let {
+            it.copy(status = it.status!!.copy(syncLabel = "In sync", reviewLabel = "Draft #42", cleanupChecked = true))
+        }
+        val variants = listOf(
+            known.status!! to ("Not merged" to "Merge required"),
+            known.status.copy(cleanupChecked = false) to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewLabel = "Unknown") to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewLoading = true) to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewError = "Offline") to ("Unknown" to "GitHub unavailable"),
+        )
+        val dialog = WorktreeRemovalDialog(project, variants.mapIndexed { index, (status, _) ->
+            val entry = known.entry.copy(directory = "/repo-$index")
+            known.copy(entry = entry, status = status.copy(identity = WorktreeIdentity(entry)))
+        })
+        try {
+            variants.forEachIndexed { index, (status, expected) ->
+                assertEquals(listOf("In sync", status.reviewLabel, expected.first).distinct().joinToString(" · "),
+                    dialog.candidatesTable.getValueAt(index, 2))
+                val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(index, 2), index, 2) as JLabel
+                assertEquals(expected.second, renderer.toolTipText)
+                assertFalse(dialog.choices[index].selected.isEnabled)
+            }
+        } finally { dialog.disposeIfNeeded() }
+    }
+
+
+    fun testUnverifiedMergeAndMultipleBlockersAreVisibleWithoutFocusingRow() {
+        val dialog = WorktreeRemovalDialog(project, listOf(candidate("/repo-feature", kind = "BLOCKED", open = true, locked = true)))
+        try {
+            dialog.closeSelectedProjects.doClick()
+            val reason = dialog.candidatesTable.getValueAt(0, 2).toString()
+            assertEquals("Local · Review · Locked · Open · Unknown", reason)
+            val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 2), 0, 2) as JLabel
+            assertNotNull(renderer.icon)
+            assertEquals(reason, renderer.accessibleContext.accessibleName)
+            assertEquals("Unlock first · Close project first · Merge status unavailable", renderer.toolTipText)
+            assertTrue(renderer.accessibleContext.accessibleDescription.contains(renderer.toolTipText))
+            val checkbox = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 0), 0, 0)
+            assertEquals("Select for removal", checkbox.accessibleContext.accessibleName)
+        } finally { dialog.disposeIfNeeded() }
+    }
+
+    fun testCleanupOpeningRefreshesOnlyMissingOrUnresolvedAccountSnapshots() {
+        val entry = candidate("/repo").entry
+        fun snapshot(label: String, error: String? = null) = WorktreeInventorySnapshot(listOf(entry), null, 1,
+            listOf(WorktreeStatusSnapshot(entry, WorktreeDisplayStatus("Clean", "", label, "", reviewError = error))))
+        val absent: WorktreeInventorySnapshot? = null
+        assertTrue(absent.needsRemovalStatusRefresh())
+        assertTrue(snapshot("Login required", "Account not yet loaded").needsRemovalStatusRefresh())
+        assertTrue(snapshot("Choose account", "No project default").needsRemovalStatusRefresh())
+        assertFalse(snapshot("Merged").needsRemovalStatusRefresh())
+        assertFalse(snapshot("Request failed", "Network unavailable").needsRemovalStatusRefresh())
+        assertFalse(snapshot("Login required").needsRemovalStatusRefresh())
     }
 
     fun testApplicationRemovalSurvivesPanelDisposalAndCallerCancellation() {
@@ -670,11 +806,18 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         assertEquals(1, item.untrackedFiles)
         assertEquals(1, item.unretainedCommits)
         assertEquals(listOf("Locked by another user"), item.blockers)
-        val panel = removalReviewPanel("/repo", listOf(plan))
-        assertTrue(panel.components.all { it is JLabel })
+        val panel = removalReviewPanel("/repo-linked", listOf(plan), mainRepository = candidate("/repo").entry,
+            currentWorktree = candidate("/repo-linked").entry)
+        assertTrue(panel.components.drop(1).all { it is JLabel })
         assertFalse(panel.components.any { it is JTextArea })
-        val descriptions = panel.components.map { it.accessibleContext.accessibleName }
-        assertTrue(descriptions.contains(item.directory))
+        val header = panel.components.first() as JPanel
+        assertTrue(header.components.all { it is JLabel })
+        val identities = header.components.map { it as JLabel }
+        assertTrue(identities[0].toolTipText.contains("Repository: /repo"))
+        assertTrue(identities[1].toolTipText.contains("Current worktree: /repo-linked"))
+        val descriptions = panel.components.drop(1).map { it.accessibleContext.accessibleName }
+        assertFalse(panel.components.drop(1).filterIsInstance<JLabel>().any { it.text == item.directory })
+        assertTrue(panel.components.drop(1).filterIsInstance<JLabel>().any { it.toolTipText == "Worktree: ${item.directory}" })
         assertTrue(descriptions.any { it.contains(item.branch!!) })
         assertTrue(descriptions.any { it.contains(item.blockers.single()) })
         assertFalse(descriptions.any { it.contains(sha) || it.contains("trackedChanges") })
@@ -699,7 +842,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         ]}""").asJsonObject
         val panel = removalResultsPanel(result)
         val descriptions = panel.components.map { it.accessibleContext.accessibleName }
-        assertTrue(descriptions.containsAll(listOf("/repo/one", "/repo/two", "removed", "blocked", "Project opened")))
+        assertTrue(descriptions.containsAll(listOf("one", "two", "removed", "blocked", "Project opened")))
         assertTrue(panel.components.all { it is JLabel })
         assertFalse(descriptions.any { it.contains("localBranchDeleted") || it.contains("results") })
     }

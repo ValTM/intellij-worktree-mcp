@@ -55,16 +55,18 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
                 val host = GithubUrlUtil.getHostFromUrl(url)
                 val server = accounts.map { it.server }.distinct().singleOrNull { it.host.equals(host, true) }
                     ?: GithubServerPath.DEFAULT_SERVER.takeIf { it.host.equals(host, true) }
-                    ?: return WorktreeReviewStatus("Unavailable", "Remote ${remote.name} is not a recognized GitHub server. Git-only operations remain available.", icon = AllIcons.General.Warning)
+                    ?: return githubStatusFailure("Unavailable", "Remote ${remote.name} is not a recognized GitHub server. If $host is GitHub Enterprise, add an account to the IDE GitHub plugin in Settings > Version Control > GitHub. gh CLI login is not used. Git-only operations remain available")
                 val path = GithubUrlUtil.getUserAndRepositoryFromRemoteUrl(url)
                     ?: throw IOException("Cannot resolve the repository URL for ${remote.name}")
                 GHRepositoryCoordinates(server, path)
             }
             val matching = accounts.filter { it.server == coordinates.serverPath }
-            val account = githubReviewAccount(matching, project.service<GithubProjectDefaultAccountHolder>().account)
+            val account = githubReviewAccount(
+                matching, project.service<GithubProjectDefaultAccountHolder>().account,
+            )
                 ?: return githubStatusFailure(
                     if (matching.isEmpty()) "Login required" else "Choose account",
-                    if (matching.isEmpty()) "Log in to ${coordinates.serverPath.host} in Settings > Version Control > GitHub"
+                    if (matching.isEmpty()) "Log in to ${coordinates.serverPath.host}"
                     else "Set the project default GitHub account; multiple accounts match ${coordinates.serverPath.host}",
                 )
             context = "$coordinates, branch $branch, account ${account.name}"
@@ -150,7 +152,9 @@ internal fun githubReviewAccount(
     ?: matching.singleOrNull()
 
 internal fun githubStatusFailure(label: String, reason: String): WorktreeReviewStatus {
-    val message = "GitHub status unavailable: ${reason.trimEnd('.')}. Click Refresh to retry."
+    val accountHelp = if (label == "Login required" || label == "Choose account")
+        " Configure the IDE GitHub plugin in Settings > Version Control > GitHub; gh CLI login is not used." else ""
+    val message = "GitHub status unavailable: ${reason.trimEnd('.')}.$accountHelp Click Refresh to retry."
     return WorktreeReviewStatus(label, message, error = message, icon = AllIcons.General.Warning)
 }
 
@@ -172,7 +176,6 @@ internal fun githubStatusFailure(error: Exception, context: String): WorktreeRev
     // SDK exception text may include request URLs or credentials; expose only the failure category and type.
     val reason = if (error is GithubStatusCodeException) "GitHub returned HTTP ${error.statusCode}" else error.javaClass.simpleName
     val action = when (label) {
-        "Login required" -> " Check Settings > Version Control > GitHub login."
         "Access denied", "Repo unavailable" -> " Check the repository URL and selected account's repository/organization access."
         else -> ""
     }
