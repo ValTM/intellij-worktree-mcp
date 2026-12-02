@@ -68,14 +68,12 @@ internal class CreateDialog(
         },
         "Branch" to branch,
         "Starting ref" to start,
-        null to plainText("HEAD and relative refs resolve in the current worktree shown above."),
-        null to plainText("For an existing branch, the ref must resolve to its tip."),
+        null to plainText("Refs use the current worktree. Existing branches require their tip."),
         "Destination" to directory,
         null to copySettings,
         null to plainText(
-            "Shared run configurations, inspection profiles and code styles only.\n" +
-                "Conflicts and settings with literal source paths are skipped.\n" +
-                "No workspace, project identity, module, database, UI or cache state is copied.",
+            "Run configurations, inspections and code styles only.\n" +
+                "Skips conflicts and source-specific paths.",
         ),
     )
 
@@ -121,21 +119,13 @@ internal class CreationReviewDialog(
             "Resolved commit" to value("head"),
             "Portable settings" to plainText(if (copySettings) "Copy after Git creation" else "Do not copy"),
             null to plainText(
-                if (copySettings) {
-                    "Copies shared run configurations, project inspection profiles and code\n" +
-                        "styles without changing payloads or environment values.\n" +
-                        "Skips existing or tracked settings, duplicate run type/name pairs and\n" +
-                        "settings with literal source-checkout paths. Never copies workspace,\n" +
-                        "project identity, modules, database, UI or cache state.\n" +
-                        "If copying fails, the created worktree is retained."
-                } else {
-                    "No IDE settings will be copied."
-                },
-            ),
+                "Run configurations, inspections and code styles only.\n" +
+                    "Skips conflicts and source-specific paths. Values stay unchanged.\n" +
+                    "Copy failure leaves the new worktree intact.",
+            ).apply { isVisible = copySettings },
             null to plainText(
-                "Creates this checkout without opening a project, running installers or\n" +
-                    "running Git hooks. If the destination, branch or starting commit changes,\n" +
-                    "creation is refused and requires a new preview.",
+                "No project opening, installers or Git hooks.\n" +
+                    "Changed destination, branch or commit requires a new preview.",
             ),
         )
         return JBScrollPane(content).apply {

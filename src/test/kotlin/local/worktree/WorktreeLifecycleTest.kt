@@ -286,7 +286,6 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertTrue(dialog.closeSelectedProjects.text.contains("No open worktrees"))
             dialog.candidatesTable.setRowSelectionInterval(1, 1)
             assertEquals(listOf(safe.entry.directory), dialog.selectedPlans.map { it["directory"].asString })
-            assertTrue(dialog.detailsPanel.accessibleContext.accessibleDescription.contains(dirty.entry.directory))
             dialog.candidatesTable.model.setValueAt(true, 1, 0)
             assertEquals(listOf(safe.entry.directory, dirty.entry.directory),
                 dialog.selectedPlans.map { it["directory"].asString })
@@ -505,7 +504,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertTrue(dialog.selection.deleteLocalChanges.isEmpty())
             dialog.closeSelectedProjects.doClick()
             assertFalse(dialog.choices[1].selected.isEnabled)
-            assertEquals("Open", dialog.candidatesTable.getValueAt(1, 2))
+            assertEquals("Local · Review · Open", dialog.candidatesTable.getValueAt(1, 2))
             assertFalse(dialog.choices[1].selected.isSelected)
             assertTrue(dialog.selection.closeProjects.isEmpty())
         } finally { dialog.disposeIfNeeded() }
@@ -560,13 +559,13 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             try {
                 assertTrue(dialog.closeSelectedProjects.isEnabled)
                 assertFalse(dialog.choices.first().selected.isSelected)
-                assertEquals("Current · Close first", dialog.candidatesTable.getValueAt(0, 2))
+                assertEquals("Current · Local · Review · Close first", dialog.candidatesTable.getValueAt(0, 2))
                 val firstCheckbox = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 0), 0, 0)
                 dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(1, 0), 1, 0)
                 assertEquals("Select for removal", firstCheckbox.accessibleContext.accessibleName)
                 dialog.closeSelectedProjects.doClick()
                 assertFalse(dialog.choices.first().selected.isEnabled)
-                assertEquals("Current · Open", dialog.candidatesTable.getValueAt(0, 2))
+                assertEquals("Current · Local · Review · Open", dialog.candidatesTable.getValueAt(0, 2))
             } finally { dialog.disposeIfNeeded() }
         } finally { com.intellij.openapi.util.io.FileUtil.delete(temporary.toFile()) }
     }
@@ -587,13 +586,13 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertNotNull(dialog.currentWorktreeLabel.icon)
             assertTrue(dialog.candidatesTable.getValueAt(0, 2).toString().contains("Main"))
             val reason = dialog.candidatesTable.getValueAt(1, 2).toString()
-            assertEquals("Current · Merge unverified", reason)
+            assertTrue(reason.contains("Current"))
+            assertTrue(reason.contains("Unknown"))
             assertFalse(reason.contains("Settings >"))
             dialog.candidatesTable.setRowSelectionInterval(1, 1)
-            assertTrue(dialog.reviewWarning.isVisible)
-            assertTrue(dialog.reviewWarning.toolTipText.contains("Settings &gt; Version Control &gt; GitHub"))
-            assertTrue(dialog.reviewWarning.accessibleContext.accessibleDescription.contains("Settings > Version Control > GitHub"))
-            assertFalse(dialog.detailsPanel.text.contains("Choose an account"))
+            val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(1, 2), 1, 2) as JLabel
+            assertEquals("GitHub unavailable", renderer.toolTipText)
+            assertTrue(renderer.accessibleContext.accessibleDescription.contains("GitHub unavailable"))
             assertFalse(reason.contains("Close first"))
             assertFalse(dialog.choices[1].selected.isEnabled)
             dialog.cleanupMode.doClick()
@@ -615,19 +614,44 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         assertFalse(first.toolTipText == second.toolTipText)
         assertFalse(first.accessibleContext.accessibleDescription == second.accessibleContext.accessibleDescription)
     }
+    fun testCleanupStateCombinesSyncReviewAndKnownMergeResult() {
+        val known = candidate("/repo-feature", kind = "BLOCKED").let {
+            it.copy(status = it.status!!.copy(syncLabel = "In sync", reviewLabel = "Draft #42", cleanupChecked = true))
+        }
+        val variants = listOf(
+            known.status!! to ("Not merged" to "Merge required"),
+            known.status.copy(cleanupChecked = false) to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewLabel = "Unknown") to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewLoading = true) to ("Unknown" to "Merge status unavailable"),
+            known.status.copy(reviewError = "Offline") to ("Unknown" to "GitHub unavailable"),
+        )
+        val dialog = WorktreeRemovalDialog(project, variants.mapIndexed { index, (status, _) ->
+            val entry = known.entry.copy(directory = "/repo-$index")
+            known.copy(entry = entry, status = status.copy(identity = WorktreeIdentity(entry)))
+        })
+        try {
+            variants.forEachIndexed { index, (status, expected) ->
+                assertEquals(listOf("In sync", status.reviewLabel, expected.first).distinct().joinToString(" · "),
+                    dialog.candidatesTable.getValueAt(index, 2))
+                val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(index, 2), index, 2) as JLabel
+                assertEquals(expected.second, renderer.toolTipText)
+                assertFalse(dialog.choices[index].selected.isEnabled)
+            }
+        } finally { dialog.disposeIfNeeded() }
+    }
+
 
     fun testUnverifiedMergeAndMultipleBlockersAreVisibleWithoutFocusingRow() {
         val dialog = WorktreeRemovalDialog(project, listOf(candidate("/repo-feature", kind = "BLOCKED", open = true, locked = true)))
         try {
             dialog.closeSelectedProjects.doClick()
             val reason = dialog.candidatesTable.getValueAt(0, 2).toString()
-            assertEquals("Locked · Open · Merge unverified", reason)
+            assertEquals("Local · Review · Locked · Open · Unknown", reason)
             val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 2), 0, 2) as JLabel
-            assertEquals(reason, renderer.text)
             assertNotNull(renderer.icon)
             assertEquals(reason, renderer.accessibleContext.accessibleName)
-            assertTrue(renderer.accessibleContext.accessibleDescription.contains("close it separately"))
-            assertTrue(renderer.accessibleContext.accessibleDescription.contains("Merge or closed-review evidence"))
+            assertEquals("Unlock first · Close project first · Merge status unavailable", renderer.toolTipText)
+            assertTrue(renderer.accessibleContext.accessibleDescription.contains(renderer.toolTipText))
             val checkbox = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 0), 0, 0)
             assertEquals("Select for removal", checkbox.accessibleContext.accessibleName)
         } finally { dialog.disposeIfNeeded() }

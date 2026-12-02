@@ -61,7 +61,10 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
                 GHRepositoryCoordinates(server, path)
             }
             val matching = accounts.filter { it.server == coordinates.serverPath }
-            val account = githubReviewAccount(matching, project.service<GithubProjectDefaultAccountHolder>().account)
+            val selectedAccount = nativeReviewAccount(repository, remote.name)
+            val account = githubReviewAccount(
+                matching, project.service<GithubProjectDefaultAccountHolder>().account, selectedAccount,
+            )
                 ?: return githubStatusFailure(
                     if (matching.isEmpty()) "Login required" else "Choose account",
                     if (matching.isEmpty()) "Log in to ${coordinates.serverPath.host}"
@@ -144,9 +147,18 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
     }
 }
 
+// JetBrains exposes no public accessor for the active PR connection; keep this SDK dependency isolated.
+@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+private fun nativeReviewAccount(repository: GitRepository, remoteName: String): GithubAccount? =
+    repository.project.service<org.jetbrains.plugins.github.pullrequest.GHRepositoryConnectionManager>()
+        .connectionState.value?.takeIf {
+            it.repo.gitRepository == repository && it.repo.gitRemote.name == remoteName
+        }?.account
+
 internal fun githubReviewAccount(
-    matching: List<GithubAccount>, projectDefault: GithubAccount?,
-): GithubAccount? = projectDefault?.takeIf { it in matching }
+    matching: List<GithubAccount>, projectDefault: GithubAccount?, selectedAccount: GithubAccount?,
+): GithubAccount? = selectedAccount?.takeIf { it in matching }
+    ?: projectDefault?.takeIf { it in matching }
     ?: matching.singleOrNull()
 
 internal fun githubStatusFailure(label: String, reason: String): WorktreeReviewStatus {

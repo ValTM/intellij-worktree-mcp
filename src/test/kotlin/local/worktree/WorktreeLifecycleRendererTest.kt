@@ -83,9 +83,9 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             val windows = panel.javaClass.getDeclaredField("windows").apply { isAccessible = true }
             for ((state, text, description) in listOf(
                 Triple(null, "Open Worktree", null),
-                Triple("current", "Current Worktree", "Current IDE project"),
-                Triple("same_window", "Switch to Worktree", "Open in this IDE window"),
-                Triple("other_window", "Switch to Worktree", "Open in another IDE window"),
+                Triple("current", "Current Worktree", "Current project"),
+                Triple("same_window", "Switch to Worktree", "This window"),
+                Triple("other_window", "Switch to Worktree", "Other window"),
                 Triple(null, "Open Worktree", null),
             )) {
                 windows.set(panel, if (state == null) emptyMap<String, String>() else mapOf("/worktree" to state))
@@ -103,7 +103,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                     panel.table, panel.table.model.getValueAt(0, 0), false, false, 0, 0,
                 ) as JLabel
                 if (description != null) assertTrue(cell.accessibleContext.accessibleName.contains(description))
-                else assertFalse(cell.accessibleContext.accessibleName.contains("IDE project") || cell.accessibleContext.accessibleName.contains("IDE window"))
+                else assertFalse(cell.accessibleContext.accessibleName.contains("Current project") || cell.accessibleContext.accessibleName.contains("window"))
             }
         } finally { Disposer.dispose(panel) }
     }
@@ -124,7 +124,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                 lock.update(event)
                 assertTrue(event.presentation.isEnabled)
                 assertEquals(if (locked) "Unlock Worktree" else "Lock Worktree", event.presentation.text)
-                assertEquals(if (locked) "Unlock the selected worktree to allow removal" else "Lock the selected worktree to protect it from removal",
+                assertEquals(if (locked) "Allow removal" else "Protect from removal",
                     event.presentation.description)
             }
         } finally { Disposer.dispose(panel) }
@@ -169,8 +169,8 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
                 .invoke(panel, WorktreeInventorySnapshot(listOf(entry, entry), null, 1, rows.map { it as WorktreeStatusSnapshot }))
             assertTrue(panel.reviewWarning.isVisible)
             assertEquals("", panel.reviewWarning.text.orEmpty())
-            assertTrue(panel.reviewWarning.toolTipText.contains("Request failed"))
-            assertEquals("Request failed", panel.reviewWarning.accessibleContext.accessibleDescription)
+            assertEquals("GitHub unavailable", panel.reviewWarning.toolTipText)
+            assertEquals("GitHub unavailable", panel.reviewWarning.accessibleContext.accessibleDescription)
             val table = panel.table
             val renderer = table.getDefaultRenderer(Any::class.java)
             fun color(row: Int, column: Int, selected: Boolean = false) = renderer.getTableCellRendererComponent(
@@ -202,20 +202,17 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             assertEquals(3, table.columnCount)
             for ((index, icon) in listOf(1 to AllIcons.Actions.Upload, 2 to AllIcons.Vcs.Branch)) {
                 val label = if (index == 1) "Ahead 2" else "Open #12"
-                val details = if (index == 1) "Two local commits" else "Review details"
                 val cell = table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
                     table, table.model.getValueAt(0, index), false, false, 0, index,
                 ) as JLabel
                 assertEquals("", cell.text)
                 assertSame(icon, cell.icon)
-                assertTrue(cell.accessibleContext.accessibleName.contains(label))
-                assertTrue(cell.accessibleContext.accessibleName.contains(details))
+                assertEquals(label, cell.accessibleContext.accessibleName)
                 val bounds = table.getCellRect(0, index, true)
                 val tooltip = table.getToolTipText(MouseEvent(
                     table, MouseEvent.MOUSE_MOVED, 0, 0, bounds.x + 1, bounds.y + 1, 0, false,
                 ))!!
-                assertTrue(tooltip.contains(label))
-                assertTrue(tooltip.contains(details))
+                assertEquals(label, tooltip)
                 assertFalse(table.model.isCellEditable(0, index))
             }
         } finally { Disposer.dispose(panel) }
@@ -408,8 +405,7 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             val reviewCell = view.table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
                 view.table, view.table.model.getValueAt(linkedRow, 2), false, false, linkedRow, 2,
             ) as JLabel
-            assertTrue(reviewCell.toolTipText.contains("Review offline"))
-            assertTrue(reviewCell.toolTipText.contains("cached review evidence"))
+            assertEquals("Open #42 · Cached · GitHub unavailable", reviewCell.toolTipText)
         } finally {
             releaseOne.complete(Unit)
             release.complete(Unit)
@@ -520,13 +516,13 @@ class WorktreeLifecycleRendererTest : HeavyPlatformTestCase() {
             fun stateDescription(): String = (view.table.getDefaultRenderer(Any::class.java).getTableCellRendererComponent(
                 view.table, view.table.model.getValueAt(row, 0), false, false, row, 0,
             ) as JLabel).accessibleContext.accessibleName
-            assertTrue(stateDescription().contains("Worktree locked"))
+            assertTrue(stateDescription().contains("Locked"))
             val status = view.javaClass.getDeclaredField("message").apply { isAccessible = true }.get(view) as JLabel
             assertFalse(status.text.contains("failed"))
             toggle.invoke(view)
             PlatformTestUtil.waitWithEventsDispatching("Unlock finishes", { !busy.getBoolean(view) }, 10)
             assertEquals(row, view.table.selectedRow)
-            assertFalse(stateDescription().contains("Worktree locked"))
+            assertFalse(stateDescription().contains("Locked"))
         } finally {
             panel?.let { Disposer.dispose(it) }
             FileUtil.delete(linkedRoot.toFile())
