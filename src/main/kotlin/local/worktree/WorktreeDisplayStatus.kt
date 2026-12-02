@@ -34,6 +34,7 @@ internal data class WorktreeDisplayStatus(
     val cleanupKind: String = "BLOCKED",
     val cleanupChecked: Boolean = false,
     val identity: WorktreeIdentity? = null,
+    val reviewErrorLabel: String? = null,
 ) {
     fun withoutCleanup(): WorktreeDisplayStatus =
         if (!cleanupChecked && cleanupKind == "BLOCKED" && !mergedHeadCovered) this
@@ -98,10 +99,10 @@ internal fun reviewSummary(
     }
     val proof = if (merged) {
         if (mergeProof != null) " Source HEAD ${mergeProof.head} must still be verified against ${mergeProof.baseRepository}:${mergeProof.baseBranch}."
-        else " GitHub did not return a complete merge target proof; cleanup is unavailable. Check the GitHub remote and Fetch."
+        else " GitHub did not return a complete merge target proof; cleanup is unavailable. Check the GitHub remote and use Fetch and Update PRs."
     } else if (state == "closed") " Closed without merging; no merge coverage." else ""
     return WorktreeReviewStatus(
-        "$label #$number", "$label pull request #$number: $title.$proof GitHub snapshot; click Fetch to update.",
+        "$label #$number", "$label pull request #$number: $title.$proof Use Fetch and Update PRs to check again.",
         url, mergeProof.takeIf { merged },
         icon = when {
             merged -> AllIcons.Vcs.Merge
@@ -120,7 +121,7 @@ internal object WorktreeStatusReader {
         fun snapshot(status: WorktreeDisplayStatus) = WorktreeLocalStatus(entry, status.copy(identity = WorktreeIdentity(entry)))
         if (entry.bare) return@withContext snapshot(WorktreeDisplayStatus("Bare", "Bare repository has no working tree.", "—", "No checked-out branch.", syncIcon = AllIcons.Nodes.Folder, reviewIcon = AllIcons.General.Remove))
         if (!Files.isDirectory(Path.of(entry.directory))) return@withContext snapshot(WorktreeDisplayStatus(
-            "Missing", "Worktree directory is missing or inaccessible. ${entry.prunable.orEmpty()}", "Unknown", "Restore the directory and Refresh before checking its review.",
+            "Missing", "Worktree directory is missing or inaccessible. ${entry.prunable.orEmpty()}", "Unknown", "Restore the directory and use Refresh Local Status before checking its review.",
             syncIcon = AllIcons.General.Warning, reviewIcon = AllIcons.General.Warning,
         ))
         try {
@@ -128,7 +129,7 @@ internal object WorktreeStatusReader {
             val head = GitWorktrees.git(directory, "rev-parse", "--verify", "HEAD^{commit}").trim()
             val branch = GitWorktrees.git(directory, "rev-parse", "--symbolic-full-name", "HEAD").trim()
             if (head != entry.head || branch != (entry.branch?.let { "refs/heads/$it" } ?: "HEAD")) {
-                throw IOException("Worktree HEAD changed during inspection; click Refresh.")
+                throw IOException("Worktree HEAD changed during inspection; use Refresh Local Status.")
             }
             // Read-only status must not refresh the index and wake the inventory watcher again.
             val porcelain = GitWorktrees.git(directory, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
@@ -152,9 +153,9 @@ internal object WorktreeStatusReader {
             val locked = entry.locked?.let { "Locked${if (it.isEmpty()) "" else ": $it"}. " }.orEmpty()
             val label = listOfNotNull(if (entry.locked != null) "Locked" else null, sync.first, dirty.takeIf { it != "Clean" }).joinToString(" · ")
             WorktreeLocalStatus(entry, WorktreeDisplayStatus(
-                label, locked + sync.second + " Working tree: $dirty. Remote counts use local refs; click Fetch to update them.",
+                label, locked + sync.second + " Working tree: $dirty. Remote counts use local refs; use Fetch and Update PRs to update them.",
                 if (detached) "—" else REVIEW_NOT_CHECKED,
-                if (detached) "Detached HEAD has no branch review." else "Use Fetch to check pull requests.",
+                if (detached) "Detached HEAD has no branch review." else "Use Fetch and Update PRs to check pull requests.",
                 syncIcon = sync.third,
                 reviewIcon = AllIcons.General.Remove,
                 hasLocalChanges = porcelain.isNotEmpty(),
@@ -166,7 +167,7 @@ internal object WorktreeStatusReader {
         } catch (cancelled: ProcessCanceledException) {
             throw cancelled
         } catch (error: Exception) {
-            val message = "Cannot inspect worktree: ${error.message}. Click Refresh after fixing Git or directory access."
+            val message = "Cannot inspect worktree: ${error.message}. Use Refresh Local Status after fixing Git or directory access."
             snapshot(WorktreeDisplayStatus("Unknown", message, "Unknown", "Review coverage cannot be established.", error = message,
                 syncIcon = AllIcons.General.Warning, reviewIcon = AllIcons.General.Warning))
         }
@@ -183,9 +184,9 @@ internal object WorktreeStatusReader {
                     WorktreeReviewStatus("—", "Detached HEAD has no branch review.", icon = AllIcons.General.Remove)
                 } else {
                     val repository = repository(project, repositoryDirectory)
-                    if (repository == null) WorktreeReviewStatus("Unavailable", "Open the repository as an IDE Git root, then Fetch.", icon = AllIcons.General.Warning)
+                    if (repository == null) unavailableReview("Git root unavailable", "Open the repository as an IDE Git root, then use Fetch and Update PRs.")
                     else project.getService(WorktreeReviewStatusProvider::class.java)?.read(repository, local.remoteName, entry.branch)
-                        ?: WorktreeReviewStatus("Unavailable", "Enable the GitHub plugin for pull request status. Git operations remain available.", icon = AllIcons.General.Warning)
+                        ?: unavailableReview("GitHub disabled", "Enable the GitHub plugin for pull request status. Git operations remain available.")
                 }
                 // Advisory local proof only; destructive cleanup still checks the live default target.
                 val coverage = if (cleanup && !entry.main && entry.locked == null && entry.prunable == null) {
@@ -201,8 +202,9 @@ internal object WorktreeStatusReader {
                     mergedHeadCovered = coverage?.kind == "MERGED" && unchanged && local.clean,
                     cleanupKind = if (unchanged) coverage?.kind ?: "BLOCKED" else "BLOCKED",
                     cleanupChecked = unchanged && coverage?.fingerprint?.isNotEmpty() == true,
-                    error = if (!unchanged) "Worktree HEAD changed during inspection; click Refresh." else null,
+                    error = if (!unchanged) "Worktree HEAD changed during inspection; use Refresh Local Status." else null,
                     reviewError = review.error,
+                    reviewErrorLabel = review.label.takeIf { review.error != null },
                     reviewIcon = review.icon,
                     reviewLoading = false,
                 )
@@ -213,11 +215,15 @@ internal object WorktreeStatusReader {
             } catch (error: Exception) {
                 local.status.copy(
                     reviewLabel = "Unavailable", reviewDetails = "Pull request status could not be loaded.",
-                    reviewError = error.message ?: "Review inspection failed",
+                    reviewError = "Pull request status could not be loaded (${error.javaClass.simpleName}). Use Fetch and Update PRs to retry.",
+                    reviewErrorLabel = "Unavailable",
                     reviewIcon = AllIcons.General.Warning, reviewLoading = false,
                 )
             }
         }
+
+    private fun unavailableReview(label: String, details: String): WorktreeReviewStatus =
+        WorktreeReviewStatus(label, details, error = details, icon = AllIcons.General.Warning)
 
     fun withReview(status: WorktreeDisplayStatus, review: WorktreeDisplayStatus): WorktreeDisplayStatus =
         review.copy(
@@ -239,14 +245,19 @@ internal object WorktreeStatusReader {
             reviewLabel = previous.reviewLabel, reviewDetails = previous.reviewDetails, reviewUrl = previous.reviewUrl,
             reviewCached = previous.reviewLabel != "—" && (previous.reviewCached || previous.reviewError == null),
             reviewLoading = loading, reviewError = status.reviewError ?: previous.reviewError,
+            reviewErrorLabel = if (status.reviewError != null) status.reviewErrorLabel else previous.reviewErrorLabel,
             reviewIcon = if (status.reviewError != null) status.reviewIcon else previous.reviewIcon,
             mergedHeadCovered = cleanup.cleanupKind == "MERGED" && !status.hasLocalChanges,
             cleanupKind = cleanup.cleanupKind, cleanupChecked = cleanup.cleanupChecked,
         )
     }
 
-    suspend fun refresh(project: Project, repositoryDirectory: String) = withContext(Dispatchers.IO) {
+    fun invalidateReviews(project: Project) {
         project.getService(WorktreeReviewStatusProvider::class.java)?.invalidate()
+    }
+
+    suspend fun refresh(project: Project, repositoryDirectory: String) = withContext(Dispatchers.IO) {
+        invalidateReviews(project)
         val repository = repository(project, repositoryDirectory)
             ?: throw IOException("Open $repositoryDirectory as an IDE Git root before fetching.")
         // Native fetch owns credentials, SSH prompts, and cancellation; never invoke shell gh or git fetch.
@@ -269,8 +280,8 @@ internal object WorktreeStatusReader {
     ): Triple<String, String, Icon> = when {
         detached -> Triple("Detached", "HEAD is detached; no upstream comparison is available.", AllIcons.Vcs.CommitNode)
         upstream == null && published -> Triple("No upstream", "A remote branch with this name exists, but this local branch has no configured upstream.", AllIcons.Vcs.Branch)
-        upstream == null -> Triple("Unpublished", "No upstream or same-name remote-tracking branch is known locally. Fetch to check remote publication.", AllIcons.Actions.Upload)
-        !upstreamExists -> Triple("Upstream gone", "Configured upstream $upstream is absent locally. Fetch or choose a new upstream.", AllIcons.General.Warning)
+        upstream == null -> Triple("Unpublished", "No upstream or same-name remote-tracking branch is known locally. Use Fetch and Update PRs to check remote publication.", AllIcons.Actions.Upload)
+        !upstreamExists -> Triple("Upstream gone", "Configured upstream $upstream is absent locally. Use Fetch and Update PRs or choose a new upstream.", AllIcons.General.Warning)
         ahead == null || behind == null -> Triple("Unknown", "Upstream commit counts could not be read.", AllIcons.General.Warning)
         ahead > 0 && behind > 0 -> Triple("Diverged ↑$ahead ↓$behind", "$ahead local and $behind upstream-only commits relative to $upstream.", RowIcon(AllIcons.General.ArrowUp, AllIcons.General.ArrowDown))
         ahead > 0 -> Triple("Ahead ↑$ahead", "$ahead local commits are not in $upstream.", AllIcons.General.ArrowUp)

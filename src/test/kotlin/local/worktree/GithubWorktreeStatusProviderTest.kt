@@ -1,7 +1,7 @@
 package local.worktree
 
 import com.intellij.icons.AllIcons
-import junit.framework.TestCase
+import com.intellij.testFramework.LightPlatformTestCase
 import org.jetbrains.plugins.github.api.GithubServerPath
 import org.jetbrains.plugins.github.authentication.accounts.GithubAccount
 import org.jetbrains.plugins.github.exceptions.GithubAuthenticationException
@@ -10,7 +10,7 @@ import org.jetbrains.plugins.github.exceptions.GithubRateLimitExceededException
 import org.jetbrains.plugins.github.exceptions.GithubStatusCodeException
 import java.io.IOException
 
-class GithubWorktreeStatusProviderTest : TestCase() {
+class GithubWorktreeStatusProviderTest : LightPlatformTestCase() {
     fun testProjectDefaultWinsWithoutGuessingAmongMatchingAccounts() {
         val default = GithubAccount("default", GithubServerPath.DEFAULT_SERVER, "default-id")
         val other = GithubAccount("other", GithubServerPath.DEFAULT_SERVER, "other-id")
@@ -21,6 +21,8 @@ class GithubWorktreeStatusProviderTest : TestCase() {
         assertNull(githubReviewAccount(matching, foreign))
         assertSame(other, githubReviewAccount(listOf(other), foreign))
         assertNull(githubReviewAccount(emptyList(), default))
+        val refreshed = GithubAccount("renamed-account", GithubServerPath.DEFAULT_SERVER, "default-id")
+        assertSame(refreshed, githubReviewAccount(listOf(refreshed, other), default))
     }
 
     fun testFailuresExposeCauseInsteadOfUnknownOrNoPullRequest() {
@@ -54,7 +56,7 @@ class GithubWorktreeStatusProviderTest : TestCase() {
         val status = githubStatusFailure("Choose account", "Select the project default GitHub account; multiple accounts match github.com")
         assertEquals("Choose account", status.label)
         assertTrue(status.details.contains("multiple accounts"))
-        assertTrue(status.details.contains("Fetch"))
+        assertTrue(status.details.contains("Fetch and Update PRs"))
         assertTrue(status.details.contains("IDE GitHub plugin"))
         assertTrue(status.details.contains("Settings > Version Control > GitHub"))
         assertTrue(status.details.contains("gh CLI login is not used"))
@@ -67,5 +69,19 @@ class GithubWorktreeStatusProviderTest : TestCase() {
         assertFalse(missingMessage.details.contains("login"))
         val secret = "https://secret-token@github.com/private?access_token=secret-token"
         assertFalse(githubStatusFailure(IOException(secret), "owner/repo").details.contains("secret-token"))
+    }
+
+    fun testReviewDetailsIdentifyCheckedAccountForSuccessAndFailure() {
+        val account = GithubAccount("developer", GithubServerPath("github.example.com"), "private-account-id")
+        val status = WorktreeReviewStatus("No PR", "Nothing matched.").withGithubCheck(account)
+        assertTrue(status.details.startsWith("Nothing matched. IDE account: developer (github.example.com). Checked at "))
+        assertFalse(status.details.contains("private-account-id"))
+        assertNull(status.error)
+
+        val failed = githubStatusFailure(GithubStatusCodeException("Unauthorized", 401), "owner/repo").withGithubCheck(account)
+        assertTrue(failed.details.contains("IDE account: developer (github.example.com). Checked at "))
+        assertEquals(failed.details, failed.error)
+        val loggedOut = githubStatusFailure("Login required", "Log in to github.example.com").withGithubCheck(null)
+        assertTrue(loggedOut.details.contains("IDE account: not selected. Checked at "))
     }
 }

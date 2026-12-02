@@ -9,6 +9,7 @@ import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -41,10 +42,20 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
         try {
             while (true) {
                 if (selected.closeProjects.isNotEmpty()) {
+                    val main = service<WorktreeInventoryService>().inventory(liveRepository).current().entries
+                        .singleOrNull { it.main && !it.bare }
+                        ?: error("The repository has no usable main checkout")
+                    val currentDirectory = liveProject.basePath?.let { canonicalWorktreeDirectory(it)?.toString() }
                     val approved = withContext(Dispatchers.EDT) {
                         !liveProject.isDisposed && RemovalReviewDialog(liveProject, "Close Projects Before Removal",
                             removalDetailsPanel {
-                                detail("Switch to the main worktree and close only these projects:")
+                                val openDirectories = ProjectManager.getInstance().openProjects.mapNotNull { project ->
+                                    project.basePath?.let { canonicalWorktreeDirectory(it)?.toString() }
+                                }
+                                add(worktreeSummaryLabel(main.directory, main.branch, main.head))
+                                detail(removalClosureDestination(main.directory, currentDirectory, openDirectories))
+                                if (currentDirectory in selected.closeProjects) detail("This project window will close.")
+                                detail("Close only these projects:")
                                 selected.closeProjects.forEach { directory ->
                                     val plan = selected.plans.singleOrNull { it.get("directory")?.asString == directory }
                                     add(worktreeSummaryLabel(directory, plan?.get("branch")?.takeUnless { it.isJsonNull }?.asString,
@@ -53,7 +64,7 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
                                 detail("Save prompts and close vetoes are respected. If a close fails, deletion stops.")
                                 detail("Projects already closed will remain closed, even if you cancel deletion.")
                                 detail("No worktree is deleted until you approve a fresh preview.")
-                            }, "Switch to Main and Close Projects").showAndGet()
+                            }, "Close ${selected.closeProjects.size} Projects").showAndGet()
                     }
                     if (!approved) break
                     liveProject = operations.prepareRemovalProjects(liveRepository, selected.closeProjects)
@@ -84,10 +95,10 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
                             JsonObject().apply { addProperty("directory", directory) }
                         } }
                         RemovalReviewDialog(liveProject,
-                            if (ready) "Confirm Worktree Deletion" else "Deletion Blocked — Review Fresh Preview",
+                            if (ready) "Confirm Worktree Deletion" else "Deletion Blocked — Check Updated Preview",
                             removalReviewPanel(liveRepository, shown, failure, preparedClosures,
                                 entries.singleOrNull { it.main }, entries.singleOrNull { it.directory == currentDirectory }),
-                            "Delete ${directories.size}".takeIf { ready }, allowBack = true,
+                            "Delete ${directories.size} Worktrees".takeIf { ready }, allowBack = true,
                         ).apply { show() }.exitCode
                     }
                 }
@@ -121,8 +132,9 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
                 }
                 return@launch
             }
-            if (preparedClosures) withContext(Dispatchers.EDT) {
-                notifyRemoval(liveProject, "Worktree Deletion Cancelled", "Nothing was deleted. $PROJECTS_REMAIN_CLOSED")
+            withContext(Dispatchers.EDT) {
+                notifyRemoval(liveProject, "Worktree Deletion Cancelled",
+                    if (preparedClosures) "Nothing was deleted. $PROJECTS_REMAIN_CLOSED" else "Nothing was deleted.")
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -146,6 +158,14 @@ internal class WorktreeRemovalService(private val scope: CoroutineScope) {
 }
 
 private const val PROJECTS_REMAIN_CLOSED = "Projects already closed remain closed."
+
+internal fun removalClosureDestination(
+    mainDirectory: String, currentDirectory: String?, openDirectories: Collection<String>,
+): String = when {
+    mainDirectory == currentDirectory -> "You are already in the main checkout."
+    mainDirectory in openDirectories -> "Continue in the already-open main checkout."
+    else -> "The main checkout will open first."
+}
 
 private fun notifyRemoval(project: Project, title: String, message: String) {
     NotificationGroupManager.getInstance().getNotificationGroup("Worktree Lifecycle")
@@ -253,8 +273,14 @@ internal fun removalResultsPanel(
             add(worktreeSummaryLabel(directory, item.get("branch")?.takeUnless { it.isJsonNull }?.asString,
                 item.get("head")?.takeUnless { it.isJsonNull }?.asString))
         }
-        detail(listOfNotNull(item.get("status")?.asString,
-            item.get("reason")?.takeUnless { it.isJsonNull }?.asString).joinToString(": "))
+        val status = when (item.get("status")?.asString) {
+            "removed" -> "Worktree removed"
+            "blocked" -> "Removal blocked"
+            "removal_failed" -> "Removal failed"
+            "completed" -> "Removal finished"
+            else -> "Removal did not complete"
+        }
+        detail(listOfNotNull(status, item.get("reason")?.takeUnless { it.isJsonNull }?.asString).joinToString(": "))
         if (item.get("status")?.asString == "removed") {
             detail(if (item.get("localBranchDeleted")?.asBoolean == true) "Local branch deleted" else "No local branch deleted")
         }

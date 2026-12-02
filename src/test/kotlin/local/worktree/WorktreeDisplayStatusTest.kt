@@ -131,13 +131,13 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertSame(AllIcons.Vcs.Merge, incomplete.icon)
         assertNull(incomplete.mergeProof)
         assertTrue(incomplete.details.contains("cleanup is unavailable"))
-        assertTrue(incomplete.details.contains("Fetch"))
+        assertTrue(incomplete.details.contains("Fetch and Update PRs"))
     }
 
     fun testPendingAndFailedReviewsRetainExactIdentityCleanupEvidence() {
         val identity = WorktreeIdentity("/worktree", "branch", "head")
         val local = WorktreeDisplayStatus(
-            "In sync · Dirty (1)", "Local Git snapshot", "Not checked", "Use Fetch to check pull requests.",
+            "In sync · Dirty (1)", "Local Git snapshot", "Not checked", "Use Fetch and Update PRs to check pull requests.",
             syncIcon = AllIcons.General.GreenCheckmark, reviewIcon = AllIcons.Actions.Refresh, reviewLoading = true,
             identity = identity, hasLocalChanges = true, localStatusKnown = true,
         )
@@ -153,11 +153,16 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertTrue(pending.cleanupChecked)
         val failed = WorktreeStatusReader.retainReview(local.copy(
             reviewLoading = false, reviewLabel = "Unavailable", reviewError = "Review offline",
+            reviewErrorLabel = "Rate limited",
         ), pending)
         assertEquals(local.syncLabel, failed.syncLabel)
         assertFalse(failed.reviewLoading)
         assertTrue(failed.reviewCached)
         assertEquals("Review offline", failed.reviewError)
+        assertEquals("Rate limited", failed.reviewErrorLabel)
+        assertEquals("Merged #42", failed.reviewLabel)
+        assertEquals(previous.reviewDetails, failed.reviewDetails)
+        assertEquals("Rate limited", WorktreeStatusReader.retainReview(local.copy(reviewLoading = false), failed).reviewErrorLabel)
         assertFalse(failed.mergedHeadCovered)
         assertEquals("MERGED", failed.cleanupKind)
         assertTrue(WorktreeRemovalCandidate(GitWorktree(identity.directory, identity.head, identity.branch, false, false, null, null),

@@ -158,15 +158,29 @@ internal class WorktreeInventory(
         true
     }
 
-    suspend fun refreshStatus(project: Project, repositoryDirectory: String, fetch: Boolean = false): WorktreeInventorySnapshot =
-        withContext(Dispatchers.IO) {
+    suspend fun refreshStatus(project: Project, repositoryDirectory: String, fetch: Boolean = false): WorktreeInventorySnapshot {
+        if (fetch) return refreshRemoteStatus(project, repositoryDirectory, fetch = true, cleanup = false)
+        return withContext(Dispatchers.IO) {
             observeProject(project)
-            if (!fetch) {
-                inspectCurrent()
-                return@withContext state.value!!
-            }
-            reviewMutex.withLock {
-                val failure = try {
+            inspectCurrent()
+            state.value!!
+        }
+    }
+
+    suspend fun refreshReviews(project: Project, repositoryDirectory: String): WorktreeInventorySnapshot =
+        refreshRemoteStatus(project, repositoryDirectory, fetch = false, cleanup = false)
+
+    suspend fun refreshCleanup(
+        project: Project, repositoryDirectory: String, fetch: Boolean = false,
+    ): WorktreeInventorySnapshot = refreshRemoteStatus(project, repositoryDirectory, fetch, cleanup = true)
+
+    private suspend fun refreshRemoteStatus(
+        project: Project, repositoryDirectory: String, fetch: Boolean, cleanup: Boolean,
+    ): WorktreeInventorySnapshot = withContext(Dispatchers.IO) {
+        observeProject(project)
+        reviewMutex.withLock {
+            val failure = if (fetch) {
+                try {
                     WorktreeStatusReader.refresh(project, repositoryDirectory)
                     null
                 } catch (cancelled: CancellationException) {
@@ -176,18 +190,14 @@ internal class WorktreeInventory(
                 } catch (error: Exception) {
                     "Fetch failed: ${error.message ?: "Remote refresh failed"}"
                 }
-                val local = inspectCurrent(invalidateCleanup = failure == null)
-                if (failure == null) readReviews(project, repositoryDirectory, local, cleanup = false)
-                else state.update { it?.copy(refreshFailure = failure) }
-                state.value!!
+            } else {
+                if (!cleanup) WorktreeStatusReader.invalidateReviews(project)
+                null
             }
-        }
-
-    suspend fun refreshCleanup(project: Project, repositoryDirectory: String): WorktreeInventorySnapshot = withContext(Dispatchers.IO) {
-        observeProject(project)
-        reviewMutex.withLock {
             val local = inspectCurrent(invalidateCleanup = true)
-            readReviews(project, repositoryDirectory, local, cleanup = true)
+            if (fetch) state.update { it?.copy(refreshFailure = failure) }
+            // A partial or failed fetch cannot supply cleanup proof, but PR lookups are independent.
+            readReviews(project, repositoryDirectory, local, cleanup = cleanup && failure == null)
             state.value!!
         }
     }
@@ -221,7 +231,7 @@ internal class WorktreeInventory(
                         val status = if (invalidateCleanup) row.status?.withoutCleanup() else row.status
                         row.copy(failure = failure, localLoading = false,
                             status = if (status?.reviewLoading == true) status.copy(reviewLoading = false) else status)
-                    })
+                    }, refreshFailure = previous?.refreshFailure)
             }
             return emptyList()
         }
@@ -230,7 +240,7 @@ internal class WorktreeInventory(
             WorktreeInventorySnapshot(entries, null, version, entries.map { entry ->
                 val status = previous[entry]?.status
                 WorktreeStatusSnapshot(entry, if (invalidateCleanup) status?.withoutCleanup() else status, localLoading = inspect)
-            }, refreshing = inspect)
+            }, refreshing = inspect, refreshFailure = current?.refreshFailure)
         }
         if (!inspect) return emptyList()
         var completed = false

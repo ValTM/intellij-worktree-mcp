@@ -4,10 +4,10 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
+import com.intellij.util.text.DateFormatUtil
 import git4idea.repo.GitRepository
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.plugins.github.api.GHRepositoryCoordinates
 import org.jetbrains.plugins.github.api.GithubApiRequest
 import org.jetbrains.plugins.github.api.GithubApiRequestExecutor
@@ -26,54 +26,56 @@ import org.jetbrains.plugins.github.util.GHHostedRepositoriesManager
 import org.jetbrains.plugins.github.util.GithubUrlUtil
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 // Loaded only by worktree-github.xml, so disabling GitHub never disables the Git tab.
 internal class GithubWorktreeStatusProvider(private val project: Project) : WorktreeReviewStatusProvider {
-    private val cache = ConcurrentHashMap<String, WorktreeReviewStatus>()
-    private val generation = AtomicLong()
+    @Volatile
+    private var cache = ConcurrentHashMap<String, WorktreeReviewStatus>()
 
     override fun invalidate() {
-        generation.incrementAndGet()
-        cache.clear()
+        // In-flight requests can complete, but only into the cache they started with.
+        cache = ConcurrentHashMap()
     }
 
     override suspend fun read(repository: GitRepository, remoteName: String?, branch: String): WorktreeReviewStatus {
+        val currentCache = cache
+        var selectedAccount: GithubAccount? = null
+        fun checked(status: WorktreeReviewStatus) = status.withGithubCheck(selectedAccount)
         var context = "branch $branch"
         try {
             val remotes = repository.remotes
             val remote = if (remoteName != null) remotes.singleOrNull { it.name == remoteName }
             else remotes.singleOrNull { it.name == "origin" } ?: remotes.singleOrNull()
-            if (remote == null) return WorktreeReviewStatus("Unavailable", "Choose an upstream remote (or an unambiguous origin) and Fetch to locate the review.", icon = AllIcons.General.Warning)
+            if (remote == null) return checked(githubStatusFailure("No GitHub remote", "Choose an upstream remote or an unambiguous origin"))
             val accounts = GithubAuthenticationManager.getInstance().getAccounts()
             val mapping = project.service<GHHostedRepositoriesManager>().knownRepositoriesState.value.singleOrNull {
                 it.gitRepository == repository && it.gitRemote == remote
             }
             val coordinates = mapping?.repository ?: run {
                 val url = remote.urls.singleOrNull()
-                    ?: return WorktreeReviewStatus("Unavailable", "Remote ${remote.name} has multiple URLs; select an unambiguous GitHub remote.", icon = AllIcons.General.Warning)
+                    ?: return checked(githubStatusFailure("Ambiguous remote", "Remote ${remote.name} needs exactly one URL to locate pull requests"))
                 val host = GithubUrlUtil.getHostFromUrl(url)
                 val server = accounts.map { it.server }.distinct().singleOrNull { it.host.equals(host, true) }
                     ?: GithubServerPath.DEFAULT_SERVER.takeIf { it.host.equals(host, true) }
-                    ?: return githubStatusFailure("Unavailable", "Remote ${remote.name} is not a recognized GitHub server. If $host is GitHub Enterprise, add an account to the IDE GitHub plugin in Settings > Version Control > GitHub. gh CLI login is not used. Git-only operations remain available")
+                    ?: return checked(githubStatusFailure("Unsupported remote", "Remote ${remote.name} does not match an IDE GitHub server. If $host is GitHub Enterprise, add an account in Settings > Version Control > GitHub. Git-only operations remain available"))
                 val path = GithubUrlUtil.getUserAndRepositoryFromRemoteUrl(url)
-                    ?: throw IOException("Cannot resolve the repository URL for ${remote.name}")
+                    ?: return checked(githubStatusFailure("Invalid GitHub remote", "Cannot resolve the repository path for ${remote.name}"))
                 GHRepositoryCoordinates(server, path)
             }
             val matching = accounts.filter { it.server == coordinates.serverPath }
             val account = githubReviewAccount(
                 matching, project.service<GithubProjectDefaultAccountHolder>().account,
             )
-                ?: return githubStatusFailure(
+                ?: return checked(githubStatusFailure(
                     if (matching.isEmpty()) "Login required" else "Choose account",
                     if (matching.isEmpty()) "Log in to ${coordinates.serverPath.host}"
                     else "Set the project default GitHub account; multiple accounts match ${coordinates.serverPath.host}",
-                )
-            context = "$coordinates, branch $branch, account ${account.name}"
+                ))
+            selectedAccount = account
+            context = "$coordinates, branch $branch"
             val key = "${account.id}\u0000$coordinates\u0000${remote.name}\u0000${remote.urls}\u0000$branch"
-            cache[key]?.let { return it }
-            val loadedGeneration = generation.get()
-            val result = withTimeout(30_000) {
+            currentCache[key]?.let { return it }
+            val result = withTimeoutOrNull(30_000) {
                 val executor = GithubApiRequestExecutor.Factory.getInstance().create(account)
                 val headFilter = "${coordinates.repositoryPath.owner}:$branch"
                 // Native REST pagination, not GitHub search: exact head filtering avoids search indexing lag.
@@ -91,7 +93,7 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
                 val open = numbers(GithubIssueState.open)
                 val closed = numbers(GithubIssueState.closed)
                 val candidates = (open + closed).distinct().sortedDescending()
-                if (candidates.isEmpty()) WorktreeReviewStatus("No PR", "No pull request for $headFilter in $coordinates. Click Fetch to query GitHub again.", icon = AllIcons.General.Remove)
+                if (candidates.isEmpty()) WorktreeReviewStatus("No PR", "No pull request for $headFilter in $coordinates. Use Fetch and Update PRs to check again.", icon = AllIcons.General.Remove)
                 else {
                     val path = coordinates.repositoryPath
                     val reviews = candidates.map { number ->
@@ -131,30 +133,33 @@ internal class GithubWorktreeStatusProvider(private val project: Project) : Work
                         closedProofs = reviews.flatMap { it.closedProofs },
                     )
                 }
-            }
-            if (generation.get() == loadedGeneration) cache[key] = result
-            return result
-        } catch (timeout: TimeoutCancellationException) {
-            return githubStatusFailure("Timed out", "GitHub request timed out for $context")
+            } ?: return checked(githubStatusFailure("Timed out", "GitHub request timed out for $context"))
+            return checked(result).also { currentCache[key] = it }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (cancelled: ProcessCanceledException) {
             throw cancelled
         } catch (error: Exception) {
-            return githubStatusFailure(error, context)
+            return checked(githubStatusFailure(error, context))
         }
     }
 }
 
 internal fun githubReviewAccount(
     matching: List<GithubAccount>, projectDefault: GithubAccount?,
-): GithubAccount? = projectDefault?.takeIf { it in matching }
+): GithubAccount? = matching.singleOrNull { it.id == projectDefault?.id }
     ?: matching.singleOrNull()
+
+internal fun WorktreeReviewStatus.withGithubCheck(account: GithubAccount?): WorktreeReviewStatus {
+    val name = account?.let { "${it.name} (${it.server.host})" } ?: "not selected"
+    val metadata = "IDE account: $name. Checked at ${DateFormatUtil.formatDateTime(System.currentTimeMillis())}."
+    return copy(details = "$details $metadata", error = error?.let { "$it $metadata" })
+}
 
 internal fun githubStatusFailure(label: String, reason: String): WorktreeReviewStatus {
     val accountHelp = if (label == "Login required" || label == "Choose account")
         " Configure the IDE GitHub plugin in Settings > Version Control > GitHub; gh CLI login is not used." else ""
-    val message = "GitHub status unavailable: ${reason.trimEnd('.')}.$accountHelp Click Fetch to retry."
+    val message = "${reason.trimEnd('.')}.$accountHelp Use Fetch and Update PRs to retry."
     return WorktreeReviewStatus(label, message, error = message, icon = AllIcons.General.Warning)
 }
 
@@ -177,6 +182,8 @@ internal fun githubStatusFailure(error: Exception, context: String): WorktreeRev
     val reason = if (error is GithubStatusCodeException) "GitHub returned HTTP ${error.statusCode}" else error.javaClass.simpleName
     val action = when (label) {
         "Access denied", "Repo unavailable" -> " Check the repository URL and selected account's repository/organization access."
+        "Rate limited" -> " Wait for GitHub's rate limit to reset before retrying."
+        "Request failed" -> " Check connectivity to the GitHub server."
         else -> ""
     }
     return githubStatusFailure(label, "$context: $reason.$action")
