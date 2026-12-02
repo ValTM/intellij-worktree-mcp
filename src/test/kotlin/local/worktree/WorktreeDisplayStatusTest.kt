@@ -29,9 +29,8 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
 
     fun testRealGitDistinguishesUnpublishedNoUpstreamAndSyncDirections() = runBlocking {
         val repository = initialize()
-        suspend fun status(): WorktreeDisplayStatus = WorktreeStatusReader.read(
-            project, repository.toString(), GitWorktrees.discover(repository.toString()).single(),
-        )
+        suspend fun status(): WorktreeDisplayStatus =
+            WorktreeStatusReader.readLocal(GitWorktrees.discover(repository.toString()).single()).status
         assertEquals("Unpublished", status().syncLabel)
         assertSame(AllIcons.Actions.Upload, status().syncIcon)
         git(repository, "remote", "add", "origin", temporary.resolve("unused-remote").toString())
@@ -64,21 +63,21 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
             Files.writeString(repository.resolve("untracked.txt"), "untracked")
         }
         var entry = GitWorktrees.discover(repository.toString()).single()
-        var status = WorktreeStatusReader.read(project, repository.toString(), entry)
+        var status = WorktreeStatusReader.readLocal(entry).status
         assertTrue(status.syncLabel.contains("Dirty (1)"))
         assertTrue(status.syncLabel.contains("Untracked (1)"))
         assertTrue(status.hasLocalChanges)
         assertTrue(status.localStatusKnown)
         assertFalse(status.mergedHeadCovered)
         commit(repository, "later commit")
-        status = WorktreeStatusReader.read(project, repository.toString(), entry)
+        status = WorktreeStatusReader.readLocal(entry).status
         assertEquals("Unknown", status.syncLabel)
         assertNotNull(status.error)
         assertFalse(status.localStatusKnown)
         assertFalse(status.mergedHeadCovered)
         git(repository, "checkout", "--detach")
         entry = GitWorktrees.discover(repository.toString()).single()
-        status = WorktreeStatusReader.read(project, repository.toString(), entry)
+        status = WorktreeStatusReader.readLocal(entry).status
         assertTrue(status.syncLabel.startsWith("Detached"))
         assertEquals("—", status.reviewLabel)
         assertSame(AllIcons.Vcs.CommitNode, status.syncIcon)
@@ -87,12 +86,12 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         git(repository, "worktree", "add", "-b", "linked", linked.toString())
         git(repository, "worktree", "lock", "--reason", "Keep this checkout", linked.toString())
         entry = GitWorktrees.discover(repository.toString()).single { it.directory == linked.toString() }
-        status = WorktreeStatusReader.read(project, repository.toString(), entry)
+        status = WorktreeStatusReader.readLocal(entry).status
         assertTrue(status.syncLabel.startsWith("Locked"))
         assertTrue(status.syncDetails.contains("Keep this checkout"))
         assertFalse(status.mergedHeadCovered)
         withContext(Dispatchers.IO) { FileUtil.delete(linked.toFile()) }
-        status = WorktreeStatusReader.read(project, repository.toString(), entry)
+        status = WorktreeStatusReader.readLocal(entry).status
         assertEquals("Missing", status.syncLabel)
         assertFalse(status.localStatusKnown)
         assertFalse(status.mergedHeadCovered)
@@ -132,13 +131,13 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertSame(AllIcons.Vcs.Merge, incomplete.icon)
         assertNull(incomplete.mergeProof)
         assertTrue(incomplete.details.contains("cleanup is unavailable"))
-        assertTrue(incomplete.details.contains("Refresh"))
+        assertTrue(incomplete.details.contains("Fetch and Update PRs"))
     }
 
     fun testPendingAndFailedReviewsRetainExactIdentityCleanupEvidence() {
         val identity = WorktreeIdentity("/worktree", "branch", "head")
         val local = WorktreeDisplayStatus(
-            "In sync · Dirty (1)", "Local Git snapshot", "Loading…", "Loading pull request status.",
+            "In sync · Dirty (1)", "Local Git snapshot", "Not checked", "Use Fetch and Update PRs to check pull requests.",
             syncIcon = AllIcons.General.GreenCheckmark, reviewIcon = AllIcons.Actions.Refresh, reviewLoading = true,
             identity = identity, hasLocalChanges = true, localStatusKnown = true,
         )
@@ -154,11 +153,16 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertTrue(pending.cleanupChecked)
         val failed = WorktreeStatusReader.retainReview(local.copy(
             reviewLoading = false, reviewLabel = "Unavailable", reviewError = "Review offline",
+            reviewErrorLabel = "Rate limited",
         ), pending)
         assertEquals(local.syncLabel, failed.syncLabel)
         assertFalse(failed.reviewLoading)
         assertTrue(failed.reviewCached)
         assertEquals("Review offline", failed.reviewError)
+        assertEquals("Rate limited", failed.reviewErrorLabel)
+        assertEquals("Merged #42", failed.reviewLabel)
+        assertEquals(previous.reviewDetails, failed.reviewDetails)
+        assertEquals("Rate limited", WorktreeStatusReader.retainReview(local.copy(reviewLoading = false), failed).reviewErrorLabel)
         assertFalse(failed.mergedHeadCovered)
         assertEquals("MERGED", failed.cleanupKind)
         assertTrue(WorktreeRemovalCandidate(GitWorktree(identity.directory, identity.head, identity.branch, false, false, null, null),
@@ -178,7 +182,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         val entry = GitWorktrees.discover(repository.toString()).single()
         val local = WorktreeStatusReader.readLocal(entry)
         assertEquals("Unpublished", local.status.syncLabel)
-        assertTrue(local.status.reviewLoading)
+        assertFalse(local.status.reviewLoading)
         assertFalse(local.status.hasLocalChanges)
         commit(repository, "changed while review was pending")
         val status = WorktreeStatusReader.readReview(project, repository.toString(), local)
@@ -190,7 +194,7 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         assertFalse(status.reviewLoading)
     }
 
-    fun testLocalSnapshotCarriesMergeEvidenceWithoutAutoSelectingDirtyWorktrees() = runBlocking {
+    fun testCleanupExplicitlyComputesMergeEvidenceWithoutAutoSelectingDirtyWorktrees() = runBlocking {
         val repository = initialize()
         val head = git(repository, "rev-parse", "HEAD").trim()
         git(repository, "remote", "add", "origin", "git@github.com:owner/repo.git")
@@ -199,13 +203,16 @@ class WorktreeDisplayStatusTest : HeavyPlatformTestCase() {
         val linked = temporary.resolve("linked")
         git(repository, "worktree", "add", "-b", "feature", linked.toString())
         val entry = GitWorktrees.discover(repository.toString()).single { it.directory == linked.toString() }
-        val clean = WorktreeStatusReader.read(project, repository.toString(), entry)
+        val local = WorktreeStatusReader.readLocal(entry)
+        assertFalse(local.status.cleanupChecked)
+        assertFalse(WorktreeStatusReader.readReview(project, repository.toString(), local).cleanupChecked)
+        val clean = WorktreeStatusReader.readReview(project, repository.toString(), local, cleanup = true)
         assertTrue(clean.localStatusKnown)
         assertEquals("MERGED", clean.cleanupKind)
         assertTrue(clean.cleanupChecked)
         assertTrue(clean.mergedHeadCovered)
         withContext(Dispatchers.IO) { Files.writeString(linked.resolve("untracked.txt"), "keep") }
-        val dirty = WorktreeStatusReader.read(project, repository.toString(), entry)
+        val dirty = WorktreeStatusReader.readReview(project, repository.toString(), WorktreeStatusReader.readLocal(entry), cleanup = true)
         assertTrue(dirty.localStatusKnown)
         assertTrue(dirty.hasLocalChanges)
         assertEquals("MERGED", dirty.cleanupKind)

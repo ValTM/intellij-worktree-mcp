@@ -17,6 +17,17 @@ class WorktreeRemovalPreparationTest : HeavyPlatformTestCase() {
     override fun runInDispatchThread(): Boolean = false
     override fun isCreateDirectoryBasedProject(): Boolean = true
 
+    fun testCloseConsentDescribesMainCheckoutWithoutImplyingABranchSwitch() {
+        val main = "/repository"
+        val linked = "/linked"
+        assertEquals("You are already in the main checkout.",
+            removalClosureDestination(main, main, listOf(main, linked)))
+        assertEquals("Continue in the already-open main checkout.",
+            removalClosureDestination(main, linked, listOf(main, linked)))
+        assertEquals("The main checkout will open first.",
+            removalClosureDestination(main, linked, listOf(linked)))
+    }
+
     fun testPreparationOpensGenuineMainAndClosesOnlySelectedProject() = runBlocking {
         withRepository { repository, linked, temporary ->
             val tools = WorktreeOperations()

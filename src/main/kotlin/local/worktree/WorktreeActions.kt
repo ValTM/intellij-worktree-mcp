@@ -38,7 +38,7 @@ class OpenAndMergeWorktreeAction : DumbAwareAction() {
             !WorktreeOperations.lifecycleBusy && selectedWorktree(event) != null
         val directory = selectedWorktree(event)?.path?.path
         event.presentation.text = if (directory != null && ProjectUtil.findProject(Path.of(directory)) != null)
-            "Merge All…" else "Open and Merge All…"
+            "Merge All Windows…" else "Open and Merge All Windows…"
     }
 
     override fun actionPerformed(event: AnActionEvent) {
@@ -94,7 +94,7 @@ class WorktreeOpener(private val project: Project, private val scope: CoroutineS
         val operations = WorktreeOperations()
         if (merge) {
             val canonicalDirectory = Path.of(directory).toRealPath().toString()
-            val verb = if (operations.windowStates(project).containsKey(canonicalDirectory)) "Merge All" else "Open and Merge All"
+            val verb = if (operations.windowStates(project).containsKey(canonicalDirectory)) "Merge All Windows" else "Open and Merge All Windows"
             val entry = service<WorktreeInventoryService>().inventory(directory).current().entries
                 .singleOrNull { it.directory == canonicalDirectory }
             val confirmed = withContext(Dispatchers.EDT) {
@@ -114,11 +114,26 @@ class WorktreeOpener(private val project: Project, private val scope: CoroutineS
             else operations.worktree_open(directory, merge = merge, targetDirectory = target)
         val status = result.get("status")?.asString
         check(status == "opened" || status == "reused" || status == "switched") {
-            "Project opening did not complete: $status${result.get("reason")?.takeUnless { it.isJsonNull }?.asString?.let { ": $it" }.orEmpty()}"
+            when (status) {
+                "invalid_directory" -> "The worktree directory is invalid or unavailable."
+                "invalid_target_directory", "target_not_open", "target_unavailable" -> "The target project window is unavailable."
+                "not_in_repository" -> "This worktree is no longer registered in the repository."
+                "bare_repository" -> "A bare repository has no worktree to open."
+                "open_cancelled" -> "Opening the project was cancelled or declined by the IDE."
+                "unavailable_modal" -> "Dismiss the open IDE dialog before opening the worktree."
+                "operation_in_progress" -> "Another project window operation is in progress."
+                else -> result.get("reason")?.takeUnless { it.isJsonNull }?.asString ?: "Could not open the project."
+            }
         }
         val mergeStatus = result.getAsJsonObject("merge")?.get("status")?.asString
         check(!merge || mergeStatus == "merged" || mergeStatus == "not_needed") {
-            "Project $status, but window merging did not complete: $mergeStatus. The project remains open."
+            val failure = when (mergeStatus) {
+                "merge_pending" -> "The IDE did not confirm that all windows merged."
+                "target_unavailable" -> "The target project window is no longer available."
+                "unavailable_modal" -> "An open IDE dialog prevented the windows from merging."
+                else -> "The IDE could not merge the project windows."
+            }
+            "$failure The worktree project remains open."
         }
         val opened = withContext(Dispatchers.EDT) { ProjectUtil.findProject(Path.of(directory).toRealPath()) }
         check(opened != null && !opened.isDisposed) { "Project is no longer open: $directory" }

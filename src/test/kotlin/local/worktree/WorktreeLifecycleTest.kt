@@ -133,6 +133,10 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val blocked = preview("/worktrees/blocked", selectable = false, safe = false, kind = "BLOCKED")
         val dialog = removalDialog(listOf(safe, dirty, closed, blocked))
         try {
+            assertTrue(dialog.selectedPlans.isEmpty())
+            assertFalse(dialog.isOKActionEnabled)
+            assertFalse(dialog.clearSelection.isEnabled)
+            dialog.selectSafe.doClick()
             assertEquals(listOf(safe), dialog.selectedPlans)
             assertTrue(dialog.isOKActionEnabled)
             assertFalse(dialog.choices[3].selected.isEnabled)
@@ -186,11 +190,31 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         } finally { dialog.disposeIfNeeded() }
     }
 
+    fun testInitialWorktreeSelectionRequiresCurrentEligibleIdentityAndExplicitClosedPrOptIn() {
+        val selected = candidate("/worktrees/selected", dirty = true)
+        val unselected = candidate("/worktrees/unselected")
+        val changed = candidate("/worktrees/changed")
+        val locked = candidate("/worktrees/locked", locked = true)
+        val closed = candidate("/worktrees/closed", kind = "CLOSED_UNMERGED")
+        val dialog = WorktreeRemovalDialog(project,
+            listOf(selected, unselected, changed.copy(entry = changed.entry.copy(head = "new-head")), locked, closed),
+            initialWorktrees = listOf(selected, changed, locked, closed).mapTo(mutableSetOf()) { WorktreeIdentity(it.entry) })
+        try {
+            assertEquals(listOf(selected.entry.directory), dialog.selectedPlans.map { it["directory"].asString })
+            assertTrue(dialog.selection.deleteLocalChanges.isEmpty())
+            assertTrue(dialog.selection.includeClosedUnmerged.isEmpty())
+            assertTrue(dialog.choices.last().selected.isEnabled)
+            dialog.choices.last().selected.doClick()
+            assertEquals(listOf(closed.entry.directory), dialog.selection.includeClosedUnmerged)
+        } finally { dialog.disposeIfNeeded() }
+    }
+
     fun testDestructiveOptionsRequireSeparateChecksAndUseSelectedAbsoluteDirectories() {
         val safe = preview("/worktrees/safe")
         val dirty = preview("/worktrees/dirty", safe = false)
         val dialog = removalDialog(listOf(safe, dirty))
         try {
+            dialog.selectSafe.doClick()
             dialog.deleteLocalBranches.doClick()
             dialog.choices[1].selected.doClick()
             assertTrue(dialog.selection.deleteLocalChanges.isEmpty())
@@ -232,6 +256,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val absent = preview("/worktrees/deleted-remote")
         val dialog = removalDialog(listOf(present, unknown, absent))
         try {
+            dialog.selectAll.doClick()
             dialog.deleteLocalBranches.doClick()
             assertEquals(listOf("/worktrees/published", "/worktrees/unknown-remote", "/worktrees/deleted-remote"),
                 dialog.selection.deleteLocalBranches)
@@ -257,7 +282,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             val dialog = WorktreeRemovalDialog(project, candidates)
             try {
                 assertEquals(6, dialog.candidatesTable.rowCount)
-                assertEquals(listOf("/worktrees/safe"), dialog.selectedPlans.map { it["directory"].asString })
+                assertTrue(dialog.selectedPlans.isEmpty())
                 assertTrue(dialog.closeSelectedProjects.isSelected)
                 assertFalse(dialog.deleteLocalBranches.isSelected)
                 assertFalse(dialog.discardLocalChanges.isSelected)
@@ -285,10 +310,9 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertFalse(dialog.closeSelectedProjects.isEnabled)
             assertTrue(dialog.closeSelectedProjects.text.contains("No open worktrees"))
             dialog.candidatesTable.setRowSelectionInterval(1, 1)
-            assertEquals(listOf(safe.entry.directory), dialog.selectedPlans.map { it["directory"].asString })
+            assertTrue(dialog.selectedPlans.isEmpty())
             dialog.candidatesTable.model.setValueAt(true, 1, 0)
-            assertEquals(listOf(safe.entry.directory, dirty.entry.directory),
-                dialog.selectedPlans.map { it["directory"].asString })
+            assertEquals(listOf(dirty.entry.directory), dialog.selectedPlans.map { it["directory"].asString })
             assertTrue(dialog.selection.deleteLocalChanges.isEmpty())
         } finally { dialog.disposeIfNeeded() }
     }
@@ -298,6 +322,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val changed = candidate("/worktrees/changed")
         val original = WorktreeRemovalDialog(project, listOf(first, changed))
         val selected = try {
+            original.selectAll.doClick()
             original.deleteLocalBranches.doClick()
             original.discardLocalChanges.doClick()
             original.selection
@@ -325,6 +350,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val second = candidate("/worktrees/second")
         val dialog = WorktreeRemovalDialog(project, listOf(first, second))
         try {
+            dialog.selectSafe.doClick()
             val firstChoice = dialog.choices.first()
             dialog.deleteLocalBranches.doClick()
             dialog.discardLocalChanges.doClick()
@@ -375,7 +401,8 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val tableScope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         val tableObserver = tableScope.launch { shared.collect {} }
         val openProjects = mutableListOf<String>()
-        val dialog = WorktreeRemovalDialog(project, shared, { openProjects })
+        val dialog = WorktreeRemovalDialog(project, shared, { openProjects },
+            initialWorktrees = listOf(first, keep, late).mapTo(mutableSetOf()) { WorktreeIdentity(it.entry) })
         try {
             assertEquals(3, dialog.candidatesTable.rowCount)
             assertEquals(listOf("/worktrees/first", "/worktrees/keep"), dialog.selectedPlans.map { it["directory"].asString })
@@ -469,6 +496,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         val first = candidate("/worktrees/one")
         val dialog = WorktreeRemovalDialog(project, listOf(first))
         try {
+            dialog.selectSafe.doClick()
             assertTrue(dialog.isOKActionEnabled)
             dialog.deleteLocalBranches.doClick()
             dialog.deleteSelectedAction.actionPerformed(java.awt.event.ActionEvent(dialog, java.awt.event.ActionEvent.ACTION_PERFORMED, "preview"))
@@ -489,7 +517,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         ))
         try {
             assertTrue(dialog.closeSelectedProjects.isSelected)
-            assertEquals(listOf(closed.plan(true, true).toJson()), dialog.selectedPlans)
+            assertTrue(dialog.selectedPlans.isEmpty())
             assertTrue(dialog.selection.closeProjects.isEmpty())
             assertTrue(dialog.choices[1].selected.isEnabled)
             assertFalse("Enabling closure must not select the newly eligible project", dialog.choices[1].selected.isSelected)
@@ -591,7 +619,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             assertFalse(reason.contains("Settings >"))
             dialog.candidatesTable.setRowSelectionInterval(1, 1)
             val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(1, 2), 1, 2) as JLabel
-            assertEquals("GitHub unavailable", renderer.toolTipText)
+            assertTrue(renderer.toolTipText.contains("Choose an account in Settings > Version Control > GitHub"))
             assertTrue(renderer.accessibleContext.accessibleDescription.contains("GitHub unavailable"))
             assertFalse(reason.contains("Close first"))
             assertFalse(dialog.choices[1].selected.isEnabled)
@@ -634,7 +662,8 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
                 assertEquals(listOf("In sync", status.reviewLabel, expected.first).distinct().joinToString(" · "),
                     dialog.candidatesTable.getValueAt(index, 2))
                 val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(index, 2), index, 2) as JLabel
-                assertEquals(expected.second, renderer.toolTipText)
+                assertTrue(renderer.toolTipText.startsWith(expected.second + " · "))
+                assertTrue(renderer.toolTipText.contains(status.reviewDetails))
                 assertFalse(dialog.choices[index].selected.isEnabled)
             }
         } finally { dialog.disposeIfNeeded() }
@@ -650,25 +679,13 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
             val renderer = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 2), 0, 2) as JLabel
             assertNotNull(renderer.icon)
             assertEquals(reason, renderer.accessibleContext.accessibleName)
-            assertEquals("Unlock first · Close project first · Merge status unavailable", renderer.toolTipText)
+            assertTrue(renderer.toolTipText.startsWith("Unlock first · Close project first · Merge status unavailable · "))
             assertTrue(renderer.accessibleContext.accessibleDescription.contains(renderer.toolTipText))
             val checkbox = dialog.candidatesTable.prepareRenderer(dialog.candidatesTable.getCellRenderer(0, 0), 0, 0)
             assertEquals("Select for removal", checkbox.accessibleContext.accessibleName)
         } finally { dialog.disposeIfNeeded() }
     }
 
-    fun testCleanupOpeningRefreshesOnlyMissingOrUnresolvedAccountSnapshots() {
-        val entry = candidate("/repo").entry
-        fun snapshot(label: String, error: String? = null) = WorktreeInventorySnapshot(listOf(entry), null, 1,
-            listOf(WorktreeStatusSnapshot(entry, WorktreeDisplayStatus("Clean", "", label, "", reviewError = error))))
-        val absent: WorktreeInventorySnapshot? = null
-        assertTrue(absent.needsRemovalStatusRefresh())
-        assertTrue(snapshot("Login required", "Account not yet loaded").needsRemovalStatusRefresh())
-        assertTrue(snapshot("Choose account", "No project default").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Merged").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Request failed", "Network unavailable").needsRemovalStatusRefresh())
-        assertFalse(snapshot("Login required").needsRemovalStatusRefresh())
-    }
 
     fun testApplicationRemovalSurvivesPanelDisposalAndCallerCancellation() {
         val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -842,7 +859,7 @@ class WorktreeLifecycleTest : HeavyPlatformTestCase() {
         ]}""").asJsonObject
         val panel = removalResultsPanel(result)
         val descriptions = panel.components.map { it.accessibleContext.accessibleName }
-        assertTrue(descriptions.containsAll(listOf("one", "two", "removed", "blocked", "Project opened")))
+        assertTrue(descriptions.containsAll(listOf("one", "two", "Worktree removed", "Removal blocked", "Project opened")))
         assertTrue(panel.components.all { it is JLabel })
         assertFalse(descriptions.any { it.contains("localBranchDeleted") || it.contains("results") })
     }

@@ -30,6 +30,7 @@ import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.AnimatedIcon
 import com.intellij.ui.RowIcon
 import com.intellij.ui.PopupHandler
+import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanel
@@ -77,6 +78,10 @@ import javax.swing.SwingConstants
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.DefaultTableCellRenderer
 
+private const val REFRESH_LOCAL_STATUS = "Refresh Local Status"
+private const val FETCH_AND_UPDATE_PRS = "Fetch and Update PRs"
+private const val OPEN_AND_MERGE_WINDOWS = "Open and Merge All Windows…"
+
 internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<WorktreeLifecyclePanel>(BorderLayout()), Disposable, UiDataProvider {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
     private val operations = WorktreeOperations()
@@ -92,7 +97,13 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
     private val message = JBLabel("Loading worktrees…")
     internal val repositoryLabel = JBLabel().apply { updateWorktreeIdentity(null, "Repository") }
     internal val currentWorktreeLabel = JBLabel().apply { updateWorktreeIdentity(null, "Current worktree") }
-    internal val reviewWarning = JBLabel(AllIcons.General.Warning).apply { isVisible = false }
+    internal val reviewWarning = githubSettingsLink(project) {
+        repository()?.let { repository ->
+            task("Updating pull request status…") {
+                showInventoryOutcome(observeInventory(repository).refreshReviews(project, repository))
+            }
+        }
+    }
     private var activeTask: Job? = null
     private var inventory: WorktreeInventory? = null
     private var inventoryRepository: String? = null
@@ -114,9 +125,8 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             val value = rows[row]
             return when (column) {
                 0 -> worktreeDisplayName(value.entry.directory, value.entry.branch, value.entry.head)
-                1 -> value.status?.syncLabel ?: if (value.failure != null) "Unavailable" else "Loading…"
-                2 -> value.status?.let { it.reviewLabel + if (it.reviewCached) " · Cached" else "" }
-                    ?: if (value.failure != null) "Unknown" else "Loading…"
+                1 -> value.status?.syncLabel ?: if (value.localLoading) "Loading…" else "Unavailable"
+                2 -> value.status?.reviewDisplayLabel() ?: if (value.localLoading) "Loading…" else "Not checked"
                 else -> ""
             }
         }
@@ -139,7 +149,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                     x -= icon.iconWidth
                 }
             }
-            return cellDescription(index, column)
+            return cellTooltip(index, column)
         }
     }
     private val actions = actions()
@@ -169,12 +179,12 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         table.setStriped(true)
         table.autoResizeMode = JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS
         table.accessibleContext.accessibleName = "Worktree Lifecycle"
-        table.accessibleContext.accessibleDescription = "Select worktrees for lifecycle actions. Enter opens; F5 refreshes all worktrees."
-        table.emptyText.text = "No worktrees available. Refresh to retry."
+        table.accessibleContext.accessibleDescription = "Select worktrees for lifecycle actions. Enter opens; F5 refreshes local status."
+        table.emptyText.text = "No worktrees available. Use $REFRESH_LOCAL_STATUS to retry."
         table.setDefaultRenderer(Any::class.java, RowRenderer())
         table.columnModel.getColumn(0).preferredWidth = JBUI.scale(260)
         for (column in 1..2) table.columnModel.getColumn(column).apply {
-            minWidth = JBUI.scale(40)
+            minWidth = JBUI.scale(48)
             preferredWidth = JBUI.scale(48)
             maxWidth = JBUI.scale(56)
         }
@@ -217,7 +227,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         add(JBScrollPane(table), BorderLayout.CENTER)
         add(JPanel(BorderLayout(8, 0)).apply {
             add(message.apply { border = JBUI.Borders.empty(5); accessibleContext.accessibleName = "Worktree operation status" }, BorderLayout.CENTER)
-            add(JPanel().apply { add(reviewWarning); add(githubSettingsButton(project)); add(progress); add(cancelTask) }, BorderLayout.EAST)
+            add(JPanel().apply { add(reviewWarning); add(progress); add(cancelTask) }, BorderLayout.EAST)
         }, BorderLayout.SOUTH)
         PopupHandler.installRowSelectionTablePopup(table, actions, "WorktreeLifecycle.Popup")
         var shown = false
@@ -294,18 +304,14 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                             }
                             event.presentation.icon = if (state == null) icon else AllIcons.Actions.Forward
                         }
-                        "Open and Merge All…" -> event.presentation.text =
-                            if (one()?.entry?.directory in windows) "Merge All…" else text
+                        OPEN_AND_MERGE_WINDOWS -> event.presentation.text =
+                            if (one()?.entry?.directory in windows) "Merge All Windows…" else text
                         "Lock Worktree" -> {
                             val locked = one()?.entry?.locked != null
                             event.presentation.text = if (locked) "Unlock Worktree" else text
                             event.presentation.description = if (locked) "Allow removal"
                                 else "Protect from removal"
                             event.presentation.icon = if (locked) AllIcons.Ide.Readwrite else AllIcons.Ide.Readonly
-                        }
-                        "Refresh" -> {
-                            event.presentation.text = if (busy) "Refreshing…" else text
-                            event.presentation.description = if (busy) message.text else description
                         }
                     }
                 }
@@ -316,11 +322,11 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         addSeparator()
         action("Open Worktree", "Open independent project", AllIcons.Actions.MenuOpen,
             { usable() && one()?.entry?.directory?.let(windows::get) != "current" }) { openSelected() }
-        if (SystemInfoRt.isMac) action("Open and Merge All…", "Merge all project windows, including unrelated projects",
+        if (SystemInfoRt.isMac) action(OPEN_AND_MERGE_WINDOWS, "Open the project and merge all project windows, including unrelated projects",
             AllIcons.Actions.MoveToWindow, ::usable) { openSelected(merge = true) }
         addSeparator()
         action("Open Review in Worktree", "Open project and review", AllIcons.Vcs.Branch, ::reviewAvailable) { openSelected(review = true) }
-        if (SystemInfoRt.isMac) action("Open Review and Merge All…", "Open review; merge all project windows",
+        if (SystemInfoRt.isMac) action("Open Review and Merge All Windows…", "Open the pull request view and merge all project windows",
             AllIcons.Actions.MoveToWindow, ::reviewAvailable) { openSelected(merge = true, review = true) }
         addSeparator()
         action("Lock Worktree", "Protect from removal", AllIcons.Ide.Readonly,
@@ -339,10 +345,15 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             }
             override fun actionPerformed(event: AnActionEvent) { if (!operationBusy()) prune.actionPerformed(event) }
         })
-        action("Remove Worktrees…", "Review removal candidates",
+        action("Preview Removal…", "Choose worktrees and options before any deletion",
             AllIcons.General.Delete, { repository() != null && rows.isNotEmpty() }, ::remove)
         addSeparator()
-        action("Refresh", "Fetch and refresh", AllIcons.Actions.Refresh, { true }, ::refresh)
+        action(REFRESH_LOCAL_STATUS, "Read local Git status without fetching remotes or checking GitHub",
+            AllIcons.Actions.Refresh, { true }, ::refresh)
+        action(FETCH_AND_UPDATE_PRS, "Fetch Git remote refs, then check pull requests on GitHub",
+            AllIcons.Actions.Download, { repository() != null }) {
+            reload(fetch = true)
+        }
     }
 
     private fun updateRepositories() {
@@ -389,16 +400,17 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         if (operationBusy()) return
         busy = true
         repositories.isEnabled = false
-        message.text = title
+        setMessage(title)
+        reviewWarning.isEnabled = false
         cancelTask.isEnabled = true
         cancelTask.isVisible = true
         progress.isVisible = true
         if (rows.isNotEmpty()) model.fireTableRowsUpdated(0, rows.lastIndex)
         activeTask = scope.launch {
             try { withContext(Dispatchers.Default) { operation() } }
-            catch (cancelled: CancellationException) { message.text = "Operation cancelled; refresh to inspect current state"; throw cancelled }
-            catch (cancelled: ProcessCanceledException) { message.text = "Operation cancelled; refresh to inspect current state"; throw cancelled }
-            catch (error: Exception) { message.text = "$title failed: ${error.message ?: error.javaClass.simpleName}"; message.toolTipText = message.text }
+            catch (cancelled: CancellationException) { showTaskCancelled(); throw cancelled }
+            catch (cancelled: ProcessCanceledException) { showTaskCancelled(); throw cancelled }
+            catch (error: Exception) { setMessage("${title.removeSuffix("…")} failed: ${error.message ?: "Unexpected error"}") }
             finally {
                 withContext(kotlinx.coroutines.NonCancellable) {
                     try { refreshWindowStates() }
@@ -406,6 +418,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                         withContext(Dispatchers.EDT) {
                             busy = false
                             repositories.isEnabled = true
+                            reviewWarning.isEnabled = true
                             cancelTask.isVisible = false
                             progress.isVisible = false
                             activeTask = null
@@ -418,10 +431,19 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         }
     }
 
+    private fun setMessage(text: String) {
+        message.text = text
+        message.toolTipText = text
+    }
+
+    private fun showTaskCancelled() =
+        setMessage("Operation cancelled. Use $REFRESH_LOCAL_STATUS to check the current state.")
+
     private fun refresh() {
         if (operationBusy()) return
         updateRepositories()
-        reload(fetch = true)
+        inventoryRefreshPending = true
+        reload(fetch = false)
     }
 
     private fun reload(fetch: Boolean) {
@@ -442,19 +464,22 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             localReloadPending = false
             inventoryRefreshPending = false
             rows.clear(); model.fireTableDataChanged()
-            message.text = "No Git repositories mapped in this project. Refresh after configuring Git."
+            setMessage("No Git repositories mapped in this project. Configure Git, then use $REFRESH_LOCAL_STATUS.")
             return
         }
-        if (fetch) GitRepositoryManager.getInstance(project).repositories.singleOrNull { it.root.path == repository }
-            ?.workingTreeHolder?.scheduleReload()
         localReloadPending = false
         val reconcile = inventoryRefreshPending || (inventory != null && inventoryRepository == repository)
         inventoryRefreshPending = false
-        task(if (fetch) "Refreshing remote and review status…" else "Reading local worktrees…") {
+        task(if (fetch) "Fetching Git remotes and updating pull requests…" else "Refreshing local worktree status…") {
             val current = observeInventory(repository)
             val snapshot = if (fetch || reconcile) current.refreshStatus(project, repository, fetch) else current.current(project, repository)
-            withContext(Dispatchers.EDT) { applyInventory(snapshot) }
+            showInventoryOutcome(snapshot)
         }
+    }
+
+    private suspend fun showInventoryOutcome(snapshot: WorktreeInventorySnapshot) = withContext(Dispatchers.EDT) {
+        applyInventory(snapshot)
+        setMessage(inventorySummary(snapshot))
     }
 
     private suspend fun observeInventory(repository: String): WorktreeInventory = withContext(Dispatchers.EDT) {
@@ -483,17 +508,19 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         repositoryLabel.updateWorktreeIdentity(snapshot.entries.singleOrNull { it.main }, "Repository")
         val currentDirectory = repository()?.let { canonicalWorktreeDirectory(it)?.toString() ?: it }
         currentWorktreeLabel.updateWorktreeIdentity(snapshot.entries.singleOrNull { it.directory == currentDirectory }, "Current worktree", currentDirectory)
-        reviewWarning.updateReviewWarning(rows.firstNotNullOfOrNull { it.status?.reviewError })
+        reviewWarning.updateReviewWarning(rows.firstNotNullOfOrNull { it.status?.takeIf { status -> status.reviewError != null } })
         model.fireTableDataChanged()
         rows.forEachIndexed { index, row -> if (row.entry.directory in selectedPaths) table.addRowSelectionInterval(index, index) }
-        message.text = when {
-            snapshot.error != null -> "Worktree inventory unavailable: ${snapshot.error}"
-            snapshot.refreshing -> "Refreshing worktree status…"
-            snapshot.refreshFailure != null -> "Refresh failed: ${snapshot.refreshFailure}. Showing local/cached status; Refresh retries."
-            else -> "${rows.size} worktrees"
-        }
-        message.toolTipText = message.text
+        if (!busy) setMessage(inventorySummary(snapshot))
         refreshActions()
+    }
+
+    private fun inventorySummary(snapshot: WorktreeInventorySnapshot): String = when {
+        snapshot.error != null -> "Cannot read worktrees: ${snapshot.error}"
+        snapshot.refreshing -> "Refreshing worktree status…"
+        snapshot.refreshFailure != null -> "${snapshot.refreshFailure}. Showing local and cached status."
+        snapshot.rows.size == 1 -> "1 worktree"
+        else -> "${snapshot.rows.size} worktrees"
     }
 
     private fun toggleLock() {
@@ -505,7 +532,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             } finally {
                 withContext(kotlinx.coroutines.NonCancellable) { loadInventory(repository) }
             }
-            withContext(Dispatchers.EDT) { message.text = outcome(result) }
+            withContext(Dispatchers.EDT) { setMessage(outcome(result)) }
         }
     }
 
@@ -517,9 +544,10 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
         val target = project.basePath ?: return
         val switch = !merge && windows[entry.directory] != null
         task(when {
-            review -> "Opening worktree review…"
-            merge -> "Opening and merging project windows…"
-            switch -> "Switching worktree…"
+            review && merge -> "Opening the pull request view and merging project windows…"
+            review -> "Opening the pull request view…"
+            merge -> "Opening the worktree and merging project windows…"
+            switch -> "Switching to worktree…"
             else -> "Opening worktree…"
         }) {
             val result = project.service<WorktreeOpener>().openAndSelect(
@@ -527,7 +555,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                 repository.takeIf { switch },
             )
             withContext(Dispatchers.EDT) {
-                message.text = result?.let(::outcome) ?: "Window merging cancelled; nothing changed"
+                setMessage(result?.let { outcome(it, review) } ?: "Window merging cancelled; nothing changed")
             }
         }
     }
@@ -535,7 +563,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
     private fun create() {
         val repository = repository() ?: return
         val currentDirectory = canonicalWorktreeDirectory(repository)?.toString() ?: repository
-        task("Creating worktree…") {
+        task("Preparing worktree creation…") {
             var input = WorktreeCreateInput()
             while (true) {
                 val edited = withContext(Dispatchers.EDT) {
@@ -545,7 +573,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                     }
                 }
                 if (edited == null) {
-                    withContext(Dispatchers.EDT) { message.text = "Creation cancelled; nothing changed" }
+                    withContext(Dispatchers.EDT) { setMessage("Creation cancelled; nothing changed") }
                     return@task
                 }
                 input = edited
@@ -564,9 +592,10 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                 }
                 if (decision == CreationReviewDialog.BACK_EXIT_CODE) continue
                 if (decision != DialogWrapper.OK_EXIT_CODE) {
-                    withContext(Dispatchers.EDT) { message.text = "Creation cancelled; nothing changed" }
+                    withContext(Dispatchers.EDT) { setMessage("Creation cancelled; nothing changed") }
                     return@task
                 }
+                withContext(Dispatchers.EDT) { setMessage("Creating worktree…") }
                 val result = operations.worktree_create(
                     repository, directory, branch, start, preview.get("confirmation").asString, input.newBranch,
                 )
@@ -580,8 +609,7 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                     }
                 } else null
                 withContext(Dispatchers.EDT) {
-                    message.text = listOfNotNull(outcome(result), transfer).joinToString(" · ")
-                    message.toolTipText = message.text
+                    setMessage(listOfNotNull(outcome(result), transfer).joinToString(" · "))
                 }
                 loadInventory(repository)
                 return@task
@@ -597,19 +625,43 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
 
     private fun remove() {
         val repository = repository() ?: return
-        task("Preparing worktree removal preview…") {
-            val selection = selectWorktreesForRemoval(project, repository)
+        val initialWorktrees = selected().mapTo(mutableSetOf()) { WorktreeIdentity(it.entry) }
+        task("Checking candidates for worktree removal…") {
+            val selection = selectWorktreesForRemoval(project, repository, initialWorktrees = initialWorktrees)
             if (selection == null) {
-                withContext(Dispatchers.EDT) { message.text = "Deletion cancelled; nothing changed" }
+                withContext(Dispatchers.EDT) { setMessage("Removal preview cancelled; nothing changed") }
                 return@task
             }
-            // Application scope survives closure of the project that opened this panel.
-            service<WorktreeRemovalService>().remove(project, repository, selection).join()
+            // From here the application service owns confirmation and cancellation, even if this panel closes.
+            withContext(Dispatchers.EDT) {
+                cancelTask.isEnabled = false
+                cancelTask.isVisible = false
+                setMessage("Reviewing worktree removal…")
+                service<WorktreeRemovalService>().remove(project, repository, selection)
+            }.join()
+            withContext(Dispatchers.EDT) { setMessage("Removal workflow finished") }
         }
     }
 
-    private fun outcome(value: JsonObject): String = listOfNotNull(value.get("status")?.asString,
-        value.get("reason")?.takeUnless { it.isJsonNull }?.asString).joinToString(": ")
+    private fun outcome(value: JsonObject, review: Boolean = false): String {
+        val action = if (review) "Opened the pull request view" else "Selected worktree"
+        val status = when (value.get("status")?.asString) {
+            "created" -> "Created worktree"
+            "creation_incomplete" -> "Worktree creation did not finish"
+            "creation_failed" -> "Could not create worktree"
+            "invalid_request" -> "Check the worktree creation options"
+            "invalid_directory" -> "Worktree directory is invalid or unavailable"
+            "locked" -> "Locked worktree"
+            "unlocked" -> "Unlocked worktree"
+            "opened", "reused", "switched" -> when (value.getAsJsonObject("merge")?.get("status")?.asString) {
+                "merged" -> "$action and merged project windows"
+                "not_needed" -> "$action; no project windows needed merging"
+                else -> action
+            }
+            else -> "Worktree operation did not complete"
+        }
+        return listOfNotNull(status, value.get("reason")?.takeUnless { it.isJsonNull }?.asString).joinToString(": ")
+    }
 
     private fun cellDescription(index: Int, column: Int, states: List<Pair<javax.swing.Icon, String>>? = null): String {
         val row = rows[index]
@@ -623,12 +675,22 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
             2 -> listOfNotNull(
                 model.getValueAt(index, column).takeUnless { row.status?.reviewError != null && row.status.reviewCached == false },
                 "Loading…".takeIf { row.status?.reviewLoading == true },
-                "GitHub unavailable".takeIf { row.status?.reviewError != null },
+                row.status?.takeIf { it.reviewError != null }?.reviewFailureLabel(),
                 "Git unavailable".takeIf { row.failure != null || row.status?.error != null },
             ).distinct().joinToString(" · ")
             else -> (listOf(row.entry.directory) +
                 (states ?: stateIcons(row.entry)).map { it.second }).joinToString("\n")
         }
+    }
+
+    private fun cellTooltip(index: Int, column: Int, label: String = cellDescription(index, column)): String {
+        val row = rows[index]
+        val status = row.status
+        return when (column) {
+            1 -> listOfNotNull(label, status?.syncDetails, row.failure ?: status?.error)
+            2 -> listOfNotNull(label, status?.reviewDetails, status?.reviewError, row.failure ?: status?.error)
+            else -> return label
+        }.filter { it.isNotBlank() }.distinct().joinToString(" · ")
     }
 
     private inner class RowRenderer : DefaultTableCellRenderer() {
@@ -672,16 +734,21 @@ internal class WorktreeLifecyclePanel(private val project: Project) : JBPanel<Wo
                     }
                     if (status?.hasLocalChanges == true) RowIcon(sync, AllIcons.Actions.Edit) else sync
                 }
-                2 -> when {
-                    rows[row].localLoading || status?.reviewLoading == true -> loadingIcon
-                    failed -> AllIcons.General.Warning
-                    else -> status?.reviewIcon ?: AllIcons.General.Remove
+                2 -> {
+                    val review = when {
+                        rows[row].localLoading || status?.reviewLoading == true -> loadingIcon
+                        failed -> AllIcons.General.Warning
+                        status == null || status.reviewLabel == "Not checked" -> AllIcons.Actions.Refresh
+                        else -> status.reviewIcon ?: AllIcons.General.Remove
+                    }
+                    if (status?.reviewCached == true) RowIcon(review, AllIcons.Actions.Refresh) else review
                 }
                 else -> null
             }
             val description = cellDescription(row, column, states)
-            toolTipText = description
+            toolTipText = cellTooltip(row, column, description)
             getAccessibleContext().accessibleName = if (column == 0) "$value\n$description" else description
+            getAccessibleContext().accessibleDescription = toolTipText
             if (!selected && failed) foreground = UIUtil.getErrorForeground()
             return this
         }
@@ -706,11 +773,18 @@ internal class PreviewDialog(project: Project, title: String, text: String, conf
     override fun getPreferredFocusedComponent(): JComponent = details
 }
 
-internal fun githubSettingsButton(project: Project): JButton = JButton("GitHub Settings…").apply {
-    isVisible = project.getService(WorktreeReviewStatusProvider::class.java) != null
-    toolTipText = "Manage GitHub accounts"
-    addActionListener { ShowSettingsUtil.getInstance().showSettingsDialog(project, "GitHub") }
-}
+private fun githubSettingsLink(project: Project, afterClose: () -> Unit): ActionLink =
+    ActionLink("GitHub Settings…") {
+        ShowSettingsUtil.getInstance().showSettingsDialog(project, "GitHub")
+        if (!project.isDisposed) afterClose()
+    }.apply {
+        isVisible = project.getService(WorktreeReviewStatusProvider::class.java) != null
+        updateReviewWarning(null)
+    }
+
+private fun WorktreeDisplayStatus.reviewFailureLabel(): String = reviewErrorLabel ?: "GitHub unavailable"
+
+private fun WorktreeDisplayStatus.reviewDisplayLabel(): String = reviewLabel + if (reviewCached) " · Cached" else ""
 
 internal fun worktreeDisplayName(directory: String?, branch: String?, head: String?): String =
     branch ?: head?.take(7) ?: directory?.let { Path.of(it).fileName?.toString() } ?: "Unavailable"
@@ -729,7 +803,7 @@ internal fun JBLabel.updateWorktreeIdentity(entry: GitWorktree?, role: String, d
     text = if (role == "Repository") worktreeDisplayName(directory, null, null)
         else worktreeDisplayName(directory, entry?.branch, entry?.head)
     icon = if (role == "Repository") AllIcons.Nodes.HomeFolder else AllIcons.Nodes.Target
-    toolTipText = "$role: ${directory ?: "Unavailable — Refresh to retry"} · ${entry?.branch ?: entry?.head ?: "No checked-out branch"}"
+    toolTipText = "$role: ${directory ?: "Unavailable — $REFRESH_LOCAL_STATUS to retry"} · ${entry?.branch ?: entry?.head ?: "No checked-out branch"}"
     accessibleContext.accessibleName = "$role: $text"
     accessibleContext.accessibleDescription = toolTipText
 }
@@ -741,28 +815,31 @@ internal fun worktreeIdentityHeader(main: GitWorktree?, current: GitWorktree?, d
         alignmentX = Component.LEFT_ALIGNMENT
     }
 
-internal fun JBLabel.updateReviewWarning(diagnostic: String?) {
-    isVisible = diagnostic != null
-    toolTipText = diagnostic?.let { "GitHub unavailable" }
-    accessibleContext.accessibleName = "GitHub unavailable"
+private fun ActionLink.updateReviewWarning(failure: WorktreeDisplayStatus?) {
+    val label = failure?.reviewFailureLabel()
+    text = when (label) {
+        null -> "GitHub Settings…"
+        "GitHub unavailable" -> label
+        else -> "GitHub: $label"
+    }
+    toolTipText = failure?.reviewError ?: "Manage GitHub accounts and update pull request status after closing settings"
+    accessibleContext.accessibleName = text
     accessibleContext.accessibleDescription = toolTipText
-}
-
-internal fun WorktreeInventorySnapshot?.needsRemovalStatusRefresh(): Boolean = this == null || rows.any {
-    it.status?.let { status -> status.reviewError != null && (status.reviewLabel == "Login required" || status.reviewLabel == "Choose account") } == true
 }
 
 internal suspend fun selectWorktreesForRemoval(
     project: Project, repository: String, initialSelection: WorktreeRemovalDialog.Selection? = null,
+    initialWorktrees: Set<WorktreeIdentity> = emptySet(),
 ): WorktreeRemovalDialog.Selection? {
     val shared = service<WorktreeInventoryService>().inventory(repository)
-    if (shared.snapshots.value.needsRemovalStatusRefresh()) shared.refreshStatus(project, repository, fetch = false)
+    if (initialSelection?.cleanup != false) shared.refreshCleanup(project, repository)
+    else shared.refreshStatus(project, repository)
     return withContext(Dispatchers.EDT) {
         if (project.isDisposed) return@withContext null
         val dialog = WorktreeRemovalDialog(
             project, shared.snapshots,
             { ProjectManager.getInstance().openProjects.mapNotNull { it.basePath } },
-            initialSelection, repository,
+            initialSelection, repository, initialWorktrees,
         )
         if (dialog.showAndGet()) dialog.selection else null
     }
@@ -775,13 +852,15 @@ internal class WorktreeRemovalDialog(
     private val openProjects: () -> Collection<String> = { emptyList() },
     private val initialSelection: Selection? = null,
     private val repository: String = project.basePath.orEmpty(),
+    private val initialWorktrees: Set<WorktreeIdentity> = emptySet(),
 ) : DialogWrapper(project) {
     constructor(
         project: Project, snapshots: StateFlow<WorktreeInventorySnapshot?>,
         openProjects: () -> Collection<String>,
         initialSelection: Selection? = null, repository: String = project.basePath.orEmpty(),
+        initialWorktrees: Set<WorktreeIdentity> = emptySet(),
     ) : this(project, snapshots.value?.removalCandidates(openProjects()).orEmpty(),
-        initialSelection?.cleanup ?: true, snapshots, openProjects, initialSelection, repository)
+        initialSelection?.cleanup ?: true, snapshots, openProjects, initialSelection, repository, initialWorktrees)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT + ModalityState.any().asContextElement())
     private val currentRepository = (canonicalWorktreeDirectory(repository) ?: Path.of(repository).toAbsolutePath().normalize()).toString()
@@ -798,12 +877,15 @@ internal class WorktreeRemovalDialog(
     )
     private var confirmedSelection: Selection? = null
     private val status = JBLabel()
-    internal val cleanupMode = JBCheckBox("Verified cleanup", initialSelection?.cleanup ?: cleanup).apply {
+    internal val cleanupMode = JBCheckBox("Filter by merge or closed PR", initialSelection?.cleanup ?: cleanup).apply {
         isEnabled = candidates.isNotEmpty()
-        toolTipText = "Require merge or closed-PR evidence"
-        addActionListener { projectCandidates() }
+        toolTipText = "Requires merge evidence or a closed pull request. Closed, unmerged worktrees are not safe and must be selected explicitly."
+        addActionListener {
+            updateRefreshActions()
+            projectCandidates()
+        }
     }
-    internal val closeSelectedProjects = JBCheckBox("Close selected open projects before review", initialSelection?.closeProjectsEnabled ?: true).apply {
+    internal val closeSelectedProjects = JBCheckBox("Close selected open projects before removal", initialSelection?.closeProjectsEnabled ?: true).apply {
         toolTipText = "Confirm project closure before removal"
         addActionListener { projectCandidates() }
     }
@@ -819,11 +901,11 @@ internal class WorktreeRemovalDialog(
     private var focusedWorktreeDirectory: String? = null
     private fun mergeStatusKnown(display: WorktreeDisplayStatus?): Boolean =
         display?.cleanupChecked == true && display.error == null && display.reviewError == null &&
-            !display.reviewLoading && display.reviewLabel !in listOf("Unavailable", "Unknown")
+            !display.reviewLoading && display.reviewLabel !in listOf("Unavailable", "Unknown", "Not checked")
 
     private fun eligibility(plan: WorktreeRemovalSelection): String {
         val display = candidates.firstOrNull { it.entry.directory == plan.entry.directory }?.status
-        return if (!plan.eligibility.selectable) {
+        val reason = if (!plan.eligibility.selectable) {
             plan.eligibility.blocked.keys.map {
                 when (it) {
                     "MAIN_WORKTREE" -> "Main worktree"
@@ -833,7 +915,7 @@ internal class WorktreeRemovalDialog(
                     "OPEN_PROJECT" -> "Close project first"
                     "STATUS_UNKNOWN" -> "Git unavailable"
                     "CLEANUP_UNPROVEN" -> when {
-                        display?.reviewError != null || display?.reviewLabel == "Unavailable" -> "GitHub unavailable"
+                        display != null && (display.reviewError != null || display.reviewLabel == "Unavailable") -> display.reviewFailureLabel()
                         mergeStatusKnown(display) -> "Merge required"
                         else -> "Merge status unavailable"
                     }
@@ -842,11 +924,14 @@ internal class WorktreeRemovalDialog(
                 }
             }.distinct().joinToString(" · ")
         } else when {
+            plan.eligibility.cleanupKind == "CLOSED_UNMERGED" ->
+                "Closed without merging; select explicitly to include" + (if (plan.open) " · Closes before removal" else "")
             plan.open -> "Closes before removal"
-            plan.eligibility.cleanupKind == "CLOSED_UNMERGED" -> "Unmerged changes"
             !plan.eligibility.safe -> "Discard changes to remove"
             else -> "Ready to remove"
         }
+        return listOfNotNull(reason, display?.syncDetails, display?.reviewDetails, display?.reviewError)
+            .filter { it.isNotBlank() }.distinct().joinToString(" · ")
     }
     private fun state(plan: WorktreeRemovalSelection): String {
         val display = candidates.firstOrNull { it.entry.directory == plan.entry.directory }?.status
@@ -862,17 +947,19 @@ internal class WorktreeRemovalDialog(
                 "FOREIGN_WORKTREE" -> "Foreign worktree"
                 else -> "Unavailable"
             }
-        } else listOf(when {
-            plan.open -> "Close first"
-            plan.eligibility.cleanupKind == "CLOSED_UNMERGED" -> "Closed PR"
-            !plan.eligibility.safe -> "Local changes"
-            plan.eligibility.cleanupKind == "MERGED" -> "Merged"
-            else -> "Ready"
-        })
+        } else buildList {
+            if (plan.open) add("Close first")
+            when {
+                plan.eligibility.cleanupKind == "CLOSED_UNMERGED" -> add("Closed without merging")
+                !plan.open && !plan.eligibility.safe -> add("Local changes")
+                !plan.open && plan.eligibility.cleanupKind == "MERGED" -> add("Merged")
+                !plan.open -> add("Ready")
+            }
+        }
         return buildList {
             if (plan.entry.directory == currentRepository) add("Current")
             addAll(display?.syncLabel?.split(" · ").orEmpty())
-            display?.reviewLabel?.takeIf { it != "—" }?.let(::add)
+            display?.takeUnless { it.reviewLabel == "—" }?.reviewDisplayLabel()?.let(::add)
             addAll(statuses)
         }.distinct().joinToString(" · ")
     }
@@ -962,8 +1049,7 @@ internal class WorktreeRemovalDialog(
         val selectable = plan.eligibility.selectable
         return Choice(
             plan,
-            JBCheckBox("$directory — ${plan.entry.branch ?: "detached"} · ${plan.eligibility.cleanupKind}",
-                selectable && plan.eligibility.safe && !plan.open).apply {
+            JBCheckBox("$directory — ${plan.entry.branch ?: "detached"}").apply {
                 isEnabled = selectable
                 addActionListener { updateSelection() }
             },
@@ -999,33 +1085,64 @@ internal class WorktreeRemovalDialog(
         choices.forEach { it.selected.isSelected = false }
         updateSelection()
     } }
-    internal val refreshStatus = JButton("Refresh", AllIcons.Actions.Refresh).apply {
-        toolTipText = "Fetch and refresh"
-        addActionListener {
-            isEnabled = false
-            text = "Refreshing…"
-            scope.launch {
-                try {
-                    val snapshot = service<WorktreeInventoryService>().inventory(repository)
-                        .refreshStatus(project, repository, fetch = true)
-                    candidates = snapshot.removalCandidates(openProjects())
-                    projectCandidates()
-                    snapshot.refreshFailure?.let { status.text = "Refresh failed: $it" }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (cancelled: ProcessCanceledException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    status.text = "Refresh failed: ${error.message ?: error.javaClass.simpleName}"
-                } finally {
-                    text = "Refresh"
-                    isEnabled = true
+    private var statusRefreshTitle: String? = null
+    private var statusRefreshFailure: String? = null
+    internal val refreshStatus = JButton(AllIcons.Actions.Refresh).apply {
+        addActionListener { refreshCandidates(fetch = false) }
+    }
+    private val fetchStatus = JButton(AllIcons.Actions.Download).apply {
+        addActionListener { refreshCandidates(fetch = true) }
+    }
+    private val reviewWarning = githubSettingsLink(project) { refreshCandidates(fetch = false, reviewsOnly = true) }
+
+    private fun updateRefreshActions() {
+        val cleanup = cleanupMode.isSelected
+        refreshStatus.text = if (cleanup) "Recheck" else REFRESH_LOCAL_STATUS
+        refreshStatus.toolTipText = if (cleanup) "Check local Git status and GitHub cleanup evidence without fetching Git remotes"
+            else "Read local Git status without fetching remotes or checking GitHub"
+        fetchStatus.text = if (cleanup) "Fetch and Recheck" else FETCH_AND_UPDATE_PRS
+        fetchStatus.toolTipText = if (cleanup) "Fetch Git remotes, then recheck merge and closed pull request evidence"
+            else "Fetch Git remote refs, then check pull requests on GitHub"
+    }
+    private fun refreshCandidates(fetch: Boolean, reviewsOnly: Boolean = false) {
+        if (statusRefreshTitle != null) return
+        val cleanup = cleanupMode.isSelected
+        val title = when {
+            reviewsOnly -> "Updating pull request status"
+            cleanup && fetch -> "Fetching Git remotes and rechecking cleanup"
+            cleanup -> "Rechecking cleanup"
+            fetch -> "Fetching Git remotes and updating pull requests"
+            else -> "Refreshing local worktree status"
+        }
+        statusRefreshTitle = "$title…"
+        statusRefreshFailure = null
+        updateSelection()
+        scope.launch {
+            try {
+                val shared = service<WorktreeInventoryService>().inventory(repository)
+                val snapshot = when {
+                    reviewsOnly -> shared.refreshReviews(project, repository)
+                    cleanup -> shared.refreshCleanup(project, repository, fetch)
+                    else -> shared.refreshStatus(project, repository, fetch)
                 }
+                statusRefreshFailure = snapshot.error?.let { "$title failed: $it" } ?: snapshot.refreshFailure
+                candidates = snapshot.removalCandidates(openProjects())
+                projectCandidates()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cancelled: ProcessCanceledException) {
+                throw cancelled
+            } catch (error: Exception) {
+                statusRefreshFailure = "$title failed: ${error.message ?: "Unexpected error"}"
+            } finally {
+                statusRefreshTitle = null
+                if (scope.isActive) updateSelection()
             }
         }
     }
     init {
-        title = "Remove Worktrees"
+        title = "Preview Worktree Removal"
+        updateRefreshActions()
         init()
         rootPane?.defaultButton = null
         initialSelection?.let { previous ->
@@ -1039,6 +1156,10 @@ internal class WorktreeRemovalDialog(
                     (old["cleanupKind"]?.asString == choice.plan.eligibility.cleanupKind) &&
                     (old["open"]?.asBoolean == true || !choice.plan.open)
             }
+        } ?: choices.forEach { choice ->
+            val plan = choice.plan
+            choice.selected.isSelected = choice.selected.isEnabled &&
+                plan.eligibility.cleanupKind != "CLOSED_UNMERGED" && WorktreeIdentity(plan.entry) in initialWorktrees
         }
         renderCandidates()
         snapshots?.let { shared ->
@@ -1057,9 +1178,7 @@ internal class WorktreeRemovalDialog(
         val existing = choices.associateBy { it.plan.entry.directory }.toMutableMap()
         val reconciled = candidates.map { candidate ->
             val next = plan(candidate)
-            val choice = existing.remove(next.entry.directory) ?: return@map makeChoice(next).apply {
-                selected.isSelected = false
-            }
+            val choice = existing.remove(next.entry.directory) ?: return@map makeChoice(next)
             val previous = choice.plan
             val newlyUnsafe = previous.eligibility.safe && !next.eligibility.safe
             val newlyClosed = next.eligibility.cleanupKind == "CLOSED_UNMERGED" &&
@@ -1075,12 +1194,12 @@ internal class WorktreeRemovalDialog(
         existing.values.forEach { it.selected.isSelected = false }
         choices.clear()
         choices.addAll(reconciled)
-        cleanupMode.isEnabled = candidates.isNotEmpty()
         renderCandidates()
     }
     private fun renderCandidates(focusedDirectory: String? = focusedWorktreeDirectory) {
         repositoryLabel.updateWorktreeIdentity(candidates.singleOrNull { it.entry.main }?.entry, "Repository")
         currentWorktreeLabel.updateWorktreeIdentity(candidates.singleOrNull { it.entry.directory == currentRepository }?.entry, "Current worktree", repository)
+        reviewWarning.updateReviewWarning(candidates.firstNotNullOfOrNull { it.status?.takeIf { status -> status.reviewError != null } })
         tableModel.fireTableDataChanged()
         val row = choices.indexOfFirst { it.plan.entry.directory == focusedDirectory }.takeIf { it >= 0 }
             ?: 0.takeIf { choices.isNotEmpty() }
@@ -1095,12 +1214,18 @@ internal class WorktreeRemovalDialog(
         selectAll.isEnabled = choices.any { it.selected.isEnabled && !it.selected.isSelected }
         clearSelection.isEnabled = choices.any { it.selected.isSelected }
         val count = choices.count { it.selected.isEnabled && it.selected.isSelected }
-        status.text = "$count selected · ${choices.count { it.selected.isEnabled }} available"
+        status.text = statusRefreshTitle ?: statusRefreshFailure ?: "$count selected · ${choices.count { it.selected.isEnabled }} available"
+        status.toolTipText = status.text
+        val refreshing = statusRefreshTitle != null
+        cleanupMode.isEnabled = !refreshing && candidates.isNotEmpty()
+        refreshStatus.isEnabled = !refreshing
+        fetchStatus.isEnabled = !refreshing
+        reviewWarning.isEnabled = !refreshing
         closeSelectedProjects.isEnabled = choices.any { it.plan.open && !it.plan.entry.main }
-        closeSelectedProjects.text = if (closeSelectedProjects.isEnabled) "Close selected open projects before review"
-            else "Close selected open projects before review — No open worktrees"
-        setOKButtonText(if (currentSelection().closeProjects.isNotEmpty()) "Review Project Closure…" else "Review Removal…")
-        isOKActionEnabled = count > 0
+        closeSelectedProjects.text = if (closeSelectedProjects.isEnabled) "Close selected open projects before removal"
+            else "Close selected open projects before removal — No open worktrees"
+        setOKButtonText(if (choices.any { it.selected.isSelected && it.selected.isEnabled && it.plan.open }) "Close Projects…" else "Preview Removal…")
+        isOKActionEnabled = !refreshing && count > 0
     }
 
     override fun createCenterPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(12))).apply {
@@ -1108,7 +1233,6 @@ internal class WorktreeRemovalDialog(
             add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, JBUI.scale(12), 0)).apply {
                 add(repositoryLabel)
                 add(currentWorktreeLabel)
-                add(githubSettingsButton(project))
             }, BorderLayout.NORTH)
             add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0)).apply {
                 add(cleanupMode)
@@ -1116,7 +1240,7 @@ internal class WorktreeRemovalDialog(
         }, BorderLayout.NORTH)
         val list = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
             add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0)).apply {
-                add(selectSafe); add(selectAll); add(clearSelection); add(refreshStatus)
+                add(selectSafe); add(selectAll); add(clearSelection); add(refreshStatus); add(fetchStatus)
             }, BorderLayout.NORTH)
             add(JBScrollPane(candidatesTable), BorderLayout.CENTER)
             minimumSize = JBUI.size(300, 220)
@@ -1134,6 +1258,7 @@ internal class WorktreeRemovalDialog(
                 border = JBUI.Borders.emptyTop(8)
             })
             add(status.apply { border = JBUI.Borders.emptyTop(4) })
+            add(reviewWarning)
             components.filterIsInstance<JComponent>().forEach { it.alignmentX = Component.LEFT_ALIGNMENT }
         }, BorderLayout.SOUTH)
     }

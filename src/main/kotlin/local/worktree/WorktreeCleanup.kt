@@ -18,7 +18,31 @@ internal data class CleanupEvidence(val kind: String, val details: String, val f
 internal data class WorktreeCleanupTarget(val remoteName: String, val remoteUrl: String, val branch: String, val head: String)
 
 internal object WorktreeCleanup {
-    suspend fun preview(project: Project, repositoryDirectory: String, entry: GitWorktree): CleanupEvidence = withContext(Dispatchers.IO) {
+    // Each preview/apply batch gets its own live advertisements; never share them across approval.
+    internal class RemoteTargets {
+        private val advertisements = mutableMapOf<String, Result<String>>()
+
+        suspend fun target(
+            project: Project, directory: Path, remoteName: String, remoteUrl: String, endpoint: String,
+        ): WorktreeCleanupTarget {
+            val advertisement = advertisements.getOrPut(endpoint) {
+                runCatching {
+                    // Native Git owns SSH/HTTP credentials and cancellation, just as Refresh does.
+                    val handler = GitLineHandler(project, directory, GitCommand.LS_REMOTE)
+                    handler.setUrls(listOf(remoteUrl))
+                    handler.addParameters("--symref", "--", remoteUrl, "HEAD")
+                    coroutineToIndicator { Git.getInstance().runCommand(handler).getOutputOrThrow() }
+                }.onFailure {
+                    if (it is CancellationException || it is ProcessCanceledException || it !is Exception) throw it
+                }
+            }.getOrThrow()
+            return advertisedTarget(remoteName, remoteUrl, advertisement)
+        }
+    }
+
+    suspend fun preview(
+        project: Project, repositoryDirectory: String, entry: GitWorktree, targets: RemoteTargets = RemoteTargets(),
+    ): CleanupEvidence = withContext(Dispatchers.IO) {
         try {
             require(!entry.main && !entry.bare && entry.locked == null && entry.prunable == null) {
                 "Main, bare, locked, or prunable worktrees cannot be cleaned up."
@@ -32,12 +56,8 @@ internal object WorktreeCleanup {
             require(GitWorktrees.git(directory, "rev-parse", "--is-shallow-repository").trim() == "false") { "Shallow history cannot prove cleanup safety." }
             val remoteName = remoteName(directory, entry.branch)
             val remoteUrl = remoteUrl(directory, remoteName)
-            // Native Git owns SSH/HTTP credentials and cancellation, just as Refresh does.
-            val handler = GitLineHandler(project, directory, GitCommand.LS_REMOTE)
-            handler.setUrls(listOf(remoteUrl))
-            handler.addParameters("--symref", "--", remoteUrl, "HEAD")
-            val advertisement = coroutineToIndicator { Git.getInstance().runCommand(handler).getOutputOrThrow() }
-            val target = advertisedTarget(remoteName, remoteUrl, advertisement)
+            val endpoint = remoteEndpoint(directory, remoteUrl)
+            val target = targets.target(project, directory, remoteName, remoteUrl, endpoint)
             val localTarget = GitWorktrees.git(directory, "rev-parse", "--verify", "--end-of-options", "refs/remotes/$remoteName/${target.branch}^{commit}").trim()
             require(localTarget == target.head) { "Remote default target changed or has not been fetched; Refresh before cleanup." }
             val ancestry = classify(directory, head, target, null)
@@ -45,12 +65,13 @@ internal object WorktreeCleanup {
                 val review = WorktreeStatusReader.repository(project, repositoryDirectory)?.let { repository ->
                     project.getService(WorktreeReviewStatusProvider::class.java)?.read(repository, remoteName, entry.branch)
                 }
-                proofEvidence(project, directory, head, target, review)
+                if (review == null) ancestry else proofEvidence(project, directory, head, target, review)
             }
             require(remoteUrl(directory, remoteName) == remoteUrl && remoteName(directory, entry.branch) == remoteName &&
+                remoteEndpoint(directory, remoteUrl) == endpoint &&
                 GitWorktrees.git(directory, "rev-parse", "--verify", "HEAD^{commit}").trim() == head &&
                 GitWorktrees.git(directory, "rev-parse", "--symbolic-full-name", "HEAD").trim() == branch) { "Source or remote identity changed during cleanup inspection; Refresh." }
-            evidence.copy(fingerprint = fingerprint(entry.directory, branch, evidence.fingerprint))
+            evidence.copy(fingerprint = fingerprint(entry.directory, branch, endpoint, evidence.fingerprint))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (cancelled: ProcessCanceledException) {
@@ -58,6 +79,14 @@ internal object WorktreeCleanup {
         } catch (error: Exception) {
             CleanupEvidence("BLOCKED", error.message ?: "Cleanup proof is unavailable.", "")
         }
+    }
+
+    private suspend fun remoteEndpoint(directory: Path, remoteUrl: String): String {
+        // URL rewrites can differ by worktree; local relative URLs also depend on its directory.
+        val endpoint = GitWorktrees.git(directory, "ls-remote", "--get-url", "--", remoteUrl).removeSuffix("\n")
+        val colon = endpoint.indexOf(':')
+        val remote = colon > 0 && '/' !in endpoint.substring(0, colon) && endpoint.getOrNull(colon + 1) != ':'
+        return if (remote || endpoint.startsWith('/')) endpoint else directory.resolve(endpoint).toString()
     }
 
     internal fun advertisedTarget(remoteName: String, remoteUrl: String, advertisement: String): WorktreeCleanupTarget {
@@ -158,7 +187,7 @@ internal object WorktreeCleanup {
 
     internal suspend fun ancestor(directory: Path, ancestor: String, descendant: String): Boolean {
         require(validHash(ancestor) && validHash(descendant)) { "Invalid proof commit ID." }
-        return GitWorktrees.git(directory, "rev-list", "--count", "$descendant..$ancestor", "--").trim() == "0"
+        return GitWorktrees.git(directory, "--no-replace-objects", "rev-list", "--max-count=1", "$descendant..$ancestor", "--").isEmpty()
     }
 
     internal suspend fun localEvidence(directory: Path, head: String, branch: String?, review: WorktreeReviewStatus): CleanupEvidence {

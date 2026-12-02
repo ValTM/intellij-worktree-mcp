@@ -20,7 +20,10 @@ import com.intellij.openapi.project.VetoableProjectManagerListener
 import com.intellij.openapi.roots.ModuleRootManager
 import com.intellij.testFramework.HeavyPlatformTestCase
 import com.intellij.openapi.util.SystemInfoRt
+import com.intellij.openapi.vcs.ProjectLevelVcsManager
+import com.intellij.openapi.vcs.VcsDirectoryMapping
 import git4idea.GitWorkingTree
+import git4idea.repo.GitRepositoryManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.PsiTestUtil
 import kotlinx.coroutines.Dispatchers
@@ -176,6 +179,56 @@ class WorktreeToolsTest : HeavyPlatformTestCase() {
             } finally {
                 observer.cancelAndJoin()
             }
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(temporary.toFile())
+        }
+    }
+
+    fun testCleanupSkipsBlockedTargetsAndRejectsChangedRemoteProofAtApply() = runBlocking {
+        val temporary = Files.createTempDirectory("worktree-cleanup-approval-").toRealPath()
+        try {
+            val repository = Files.createDirectories(Path.of(project.basePath!!)).toRealPath()
+            val remote = Files.createDirectory(temporary.resolve("remote.git"))
+            val linked = temporary.resolve("linked")
+            suspend fun commit(message: String) {
+                GitWorktrees.git(repository, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-m", message)
+            }
+            suspend fun head() = GitWorktrees.git(repository, "rev-parse", "HEAD").trim()
+            fun target(response: JsonObject) = response.getAsJsonArray("results").single().asJsonObject
+
+            GitWorktrees.git(repository, "init", "-b", "main")
+            commit("initial")
+            val initial = head()
+            GitWorktrees.git(repository, "worktree", "add", "-b", "feature", linked.toString())
+            GitWorktrees.git(remote, "init", "--bare", "--initial-branch=main")
+            GitWorktrees.git(repository, "remote", "add", "origin", remote.toString())
+            commit("advance before preview")
+            GitWorktrees.git(repository, "push", remote.toString(), "main")
+            GitWorktrees.git(repository, "update-ref", "refs/remotes/origin/main", initial)
+            val root = requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(repository))
+            withContext(Dispatchers.EDT) {
+                ProjectLevelVcsManager.getInstance(project).setDirectoryMappings(listOf(VcsDirectoryMapping(repository.toString(), "Git")))
+            }
+            assertNotNull(GitRepositoryManager.getInstance(project).getRepositoryForRoot(root))
+            val operations = WorktreeOperations()
+            val blocked = target(operations.worktree_remove_preview(repository.toString(), listOf(repository.toString()), cleanup = true))
+            assertEquals("NOT_CHECKED", blocked["cleanupKind"].asString)
+            assertEquals(initial, GitWorktrees.git(repository, "rev-parse", "refs/remotes/origin/main").trim())
+
+            val directories = listOf(linked.toString())
+            suspend fun preview() = target(operations.worktree_remove_preview(repository.toString(), directories, cleanup = true))
+            suspend fun remove(approved: JsonObject) = target(operations.worktree_remove(repository.toString(), directories,
+                listOf(approved["confirmation"].asString), cleanup = true))
+            val approved = preview()
+            assertEquals(approved.toString(), "preview", approved["status"].asString)
+            assertEquals("MERGED", approved["cleanupKind"].asString)
+            commit("advance after approval")
+            GitWorktrees.git(repository, "push", remote.toString(), "main")
+            assertEquals("blocked", remove(approved)["status"].asString)
+            assertTrue(Files.isDirectory(linked))
+            assertEquals("removed", remove(preview())["status"].asString)
+            assertEquals(initial, GitWorktrees.git(repository, "rev-parse", "refs/heads/feature").trim())
         } finally {
             com.intellij.openapi.util.io.FileUtil.delete(temporary.toFile())
         }

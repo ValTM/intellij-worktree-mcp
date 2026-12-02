@@ -32,7 +32,7 @@ internal suspend fun openWorktreeReview(project: Project, directory: String, bra
         else Messages.showWarningDialog(
             project,
             "The worktree is open, but its review is unavailable in this project. " +
-                "Check the GitHub or GitLab connection in this project and try again.",
+                "Check the account and repository connection in this project's IDE GitHub or GitLab settings, then try again.",
             "Open Review in Worktree",
         )
     }
